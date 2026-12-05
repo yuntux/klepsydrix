@@ -2333,6 +2333,20 @@ def test_rooms_overlap_matrix(engine):
 # nouvelle.
 # =====================================================================================
 
+def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440, morning_break_minutes=None, afternoon_break_minutes=None):
+    """Construit un tuple Timeslot pour `klepsydrix_solver_py.score_course_placement` — valeurs par
+    défaut (`absolute_end_of_day` loin, pas de récréation) choisies pour ne déclencher aucune autre
+    contrainte que celle visée par le test appelant, maintenant que `define_constraints` en active
+    plusieurs à la fois (voir les tests ci-dessous, qui lisent le score PAR CONTRAINTE dans le dict
+    retourné plutôt que le total, précisément pour rester isolés des autres contraintes actives)."""
+    return (index, day_of_week, minutes_from_midnight, absolute_end_of_day, morning_break_minutes, afternoon_break_minutes)
+
+
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), forbid_break_overlap=False):
+    """Construit un tuple Course pour `klepsydrix_solver_py.score_course_placement`."""
+    return (id, parent_id, duration_minutes, period_mask, week_type, list(teacher_ids), list(non_teaching_staff_ids), forbid_break_overlap, timeslot_idx)
+
+
 def test_teacher_conflict_matches_rust_port(db_session: Session):
     """
     Même stratégie de construction que test_calculate_course_heatmap_..._unplaced_entities
@@ -2342,9 +2356,14 @@ def test_teacher_conflict_matches_rust_port(db_session: Session):
     placé dont on simule virtuellement le placement) contourne ce validateur sans jamais
     persister l'état en conflit, exactement comme le fait déjà cette suite pour heatmap/teacher
     conflict plus haut.
+
+    Les assertions côté Rust lisent le score de la contrainte "Teacher conflict" précisément dans
+    le dict par contrainte (3ᵉ élément du tuple retourné), pas le total — `penalize_unassigned_
+    course` est désormais aussi active (voir plus bas) et pénaliserait aussi un cours non placé,
+    ce qui fausserait une comparaison sur le total brut.
     """
     from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
-    from klepsydrix_solver_py import score_teacher_conflict
+    from klepsydrix_solver_py import score_course_placement
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -2367,11 +2386,14 @@ def test_teacher_conflict_matches_rust_port(db_session: Session):
     python_hard = reasons["Teacher conflict"]["impact_hard"]
     assert python_hard == -1000  # oracle : même enseignant, même créneau — conflit réel
 
-    rust_hard, rust_soft = score_teacher_conflict([
-        (other_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
-        (target_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
-    ])
-    assert (rust_hard, rust_soft) == (python_hard, 0)
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, teacher_ids=[teacher.id]),
+            _rust_course(target_course.id, 0, teacher_ids=[teacher.id]),
+        ],
+    )
+    assert breakdown.get("Teacher conflict", (0, 0, 0))[:2] == (python_hard, 0)
 
     # Cas négatif : jours différents, même professeur — aucun conflit. La résolution de
     # timeslot_idx via jointure (equal_on contre Schedule::timeslots()) doit laisser passer les
@@ -2381,23 +2403,222 @@ def test_teacher_conflict_matches_rust_port(db_session: Session):
     reasons_no_conflict = {r["name"]: r for r in heatmap_no_conflict[str(ts2.id)]["reasons"]}
     assert "Teacher conflict" not in reasons_no_conflict
 
-    rust_hard_no_conflict, rust_soft_no_conflict = score_teacher_conflict([
-        (other_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
-        (target_course.id, None, 60, 0, "W", [teacher.id], ts2.day_of_week, ts2.minutes_from_midnight),
-    ])
-    assert (rust_hard_no_conflict, rust_soft_no_conflict) == (0, 0)
+    _, _, breakdown_no_conflict = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, teacher_ids=[teacher.id]),
+            _rust_course(target_course.id, 1, teacher_ids=[teacher.id]),
+        ],
+    )
+    assert breakdown_no_conflict.get("Teacher conflict", (0, 0, 0))[:2] == (0, 0)
 
-    # Cas "cours non placé" (timeslot_idx = None, day_of_week/minutes_from_midnight non renseignés
-    # côté appel Rust) : un cours sans créneau ne doit matcher aucun Timeslot à la jointure, donc
-    # ne jamais déclencher ce conflit, même avec le même professeur qu'un cours placé — le même
-    # principe que _courses_overlap_in_time côté Python (False dès qu'un timeslot est None), mais
-    # désormais appliqué en amont, au niveau de la jointure equal_on elle-même plutôt que du
-    # filtre, ce que ce test exerce explicitement (voir domain.rs/constraints.rs).
-    rust_hard_unplaced, rust_soft_unplaced = score_teacher_conflict([
-        (other_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
-        (target_course.id, None, 60, 0, "W", [teacher.id], None, None),
-    ])
-    assert (rust_hard_unplaced, rust_soft_unplaced) == (0, 0)
+    # Cas "cours non placé" (timeslot_idx = None) : un cours sans créneau ne doit matcher aucun
+    # Timeslot à la jointure, donc ne jamais déclencher ce conflit, même avec le même professeur
+    # qu'un cours placé — le même principe que _courses_overlap_in_time côté Python (False dès
+    # qu'un timeslot est None), mais désormais appliqué en amont, au niveau de la jointure
+    # equal_on elle-même plutôt que du filtre, ce que ce test exerce explicitement (voir
+    # domain.rs/constraints.rs).
+    _, _, breakdown_unplaced = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, teacher_ids=[teacher.id]),
+            _rust_course(target_course.id, None, teacher_ids=[teacher.id]),
+        ],
+    )
+    assert breakdown_unplaced.get("Teacher conflict", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_non_teaching_staff_conflict_matches_rust_port(db_session: Session):
+    """Même stratégie que `test_teacher_conflict_matches_rust_port` — `non_teaching_staff_conflict`
+    est une copie structurelle de `teacher_conflict`, seul le champ partagé change (personnel non
+    enseignant plutôt que professeur), comme côté Python (voir constraints.rs)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from backend.app.models.non_teaching_staff import NonTeachingStaff
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    staff = NonTeachingStaff.create(db_session, {"first_name": "Assia", "last_name": "Surveillante", "role": "Surveillant", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+
+    other_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "non_teaching_staff_ids": [staff.id], "timeslot_id": ts1.id,
+    })
+    target_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "non_teaching_staff_ids": [staff.id],
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons = {r["name"]: r for r in heatmap[str(ts1.id)]["reasons"]}
+    assert "Non-teaching staff conflict" in reasons
+    python_hard = reasons["Non-teaching staff conflict"]["impact_hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, duration_minutes=30, non_teaching_staff_ids=[staff.id]),
+            _rust_course(target_course.id, 0, duration_minutes=30, non_teaching_staff_ids=[staff.id]),
+        ],
+    )
+    assert breakdown.get("Non-teaching staff conflict", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : jours différents, même membre du personnel — aucun conflit.
+    ts2 = Timeslot.create(db_session, {"day_of_week": 2, "minutes_from_midnight": 480})
+    heatmap_no_conflict = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons_no_conflict = {r["name"]: r for r in heatmap_no_conflict[str(ts2.id)]["reasons"]}
+    assert "Non-teaching staff conflict" not in reasons_no_conflict
+
+    _, _, breakdown_no_conflict = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, duration_minutes=30, non_teaching_staff_ids=[staff.id]),
+            _rust_course(target_course.id, 1, duration_minutes=30, non_teaching_staff_ids=[staff.id]),
+        ],
+    )
+    assert breakdown_no_conflict.get("Non-teaching staff conflict", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_day_overflow_matches_rust_port(db_session: Session):
+    """`course_day_overflow` : un cours dont la fin dépasse `absolute_end_of_day` du créneau. Même
+    stratégie de placement virtuel (heatmap) que les tests de conflit ci-dessus — le validateur
+    `Course.validate_placement_conflicts` (BR-001) bloque aussi le débordement de journée à la
+    persistance (voir `backend/app/models/course.py`), donc le cours cible reste non placé et on
+    laisse l'évaluateur de score le positionner virtuellement sur le créneau tardif."""
+    from backend.app.models.grid_day_settings import GridDaySettings
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+
+    day_settings = GridDaySettings(day_of_week=1)
+    day_settings._via_crud_mixin_create = True
+    db_session.add(day_settings)
+    db_session.commit()
+    day_settings._via_crud_mixin_update = True
+    day_settings.hour_day_start_minutes_after_midnight = 480  # 8h00
+    day_settings.hour_day_end_minutes_after_midnight = 1080  # 18h00
+    db_session.commit()
+
+    # 17h30, 60 minutes -> finit à 18h30, après la fin de journée (18h00).
+    ts_overflow = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 1050})
+
+    target_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 60,
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons = {r["name"]: r for r in heatmap[str(ts_overflow.id)]["reasons"]}
+    assert "Course day overflow" in reasons
+    python_hard = reasons["Course day overflow"]["impact_hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts_overflow.day_of_week, ts_overflow.minutes_from_midnight, absolute_end_of_day=1080)],
+        [_rust_course(target_course.id, 0, duration_minutes=60)],
+    )
+    assert breakdown.get("Course day overflow", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : même créneau tardif, mais `absolute_end_of_day` assez loin pour ne pas déborder.
+    _, _, breakdown_no_overflow = score_course_placement(
+        [_rust_ts(0, ts_overflow.day_of_week, ts_overflow.minutes_from_midnight, absolute_end_of_day=1440)],
+        [_rust_course(target_course.id, 0, duration_minutes=60)],
+    )
+    assert breakdown_no_overflow.get("Course day overflow", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_break_overlap_matches_rust_port(db_session: Session):
+    """`course_break_overlap` : un cours `forbid_break_overlap=True` dont le créneau contient
+    strictement la minute de récréation. Même stratégie de placement virtuel (heatmap) que
+    `course_day_overflow` ci-dessus — bloqué à la persistance par le même validateur BR-001."""
+    from backend.app.models.grid_day_settings import GridDaySettings
+    from backend.app.models.system_setting import SystemSetting
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+
+    day_settings = GridDaySettings(day_of_week=1)
+    day_settings._via_crud_mixin_create = True
+    db_session.add(day_settings)
+    db_session.commit()
+    day_settings._via_crud_mixin_update = True
+    day_settings.hour_day_start_minutes_after_midnight = 480
+    day_settings.hour_day_end_minutes_after_midnight = 1080
+    db_session.commit()
+
+    # Récréation du matin à 9h30 (570 min).
+    SystemSetting.create(db_session, {"key": "HOUR_MORNING_BREAK_START_MINUTES_AFTER_MIDNIGHT", "value": "570"})
+
+    # 9h00, 60 minutes (540 -> 600) -> chevauche la récréation (570).
+    ts_break = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+
+    target_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 60,
+        "forbid_break_overlap": True,
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons = {r["name"]: r for r in heatmap[str(ts_break.id)]["reasons"]}
+    assert "Course break overlap" in reasons
+    python_hard = reasons["Course break overlap"]["impact_hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts_break.day_of_week, ts_break.minutes_from_midnight, morning_break_minutes=570)],
+        [_rust_course(target_course.id, 0, duration_minutes=60, forbid_break_overlap=True)],
+    )
+    assert breakdown.get("Course break overlap", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : même créneau/récréation, mais forbid_break_overlap=False — plus de pénalité.
+    _, _, breakdown_allowed = score_course_placement(
+        [_rust_ts(0, ts_break.day_of_week, ts_break.minutes_from_midnight, morning_break_minutes=570)],
+        [_rust_course(target_course.id, 0, duration_minutes=60, forbid_break_overlap=False)],
+    )
+    assert breakdown_allowed.get("Course break overlap", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_penalize_unassigned_course_matches_rust_port(db_session: Session):
+    """`penalize_unassigned_course` (Overconstrained Planning, ONE_HARD) : seule contrainte de ce
+    lot qui porte sur un cours RÉELLEMENT non placé (`timeslot_id is None`), pas une simulation
+    virtuelle — `validate_placement_conflicts` s'arrête tôt dès que `timeslot_id is None` (voir
+    `backend/app/models/course.py`), donc la persistance ne lève pas. L'oracle est donc
+    `explain_timetable_score` (score de l'état réellement persisté), pas `calculate_course_heatmap`
+    (qui simule toujours un placement virtuel — jamais l'état non placé lui-même)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+
+    target_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 60,
+    })
+    db_session.commit()
+    assert target_course.timeslot_id is None
+
+    explanation = explain_timetable_score(db_session, school.id)
+    constraint_name = "Pénaliser les cours non assignés (Overconstrained Planning)"
+    assert constraint_name in explanation["matches"]
+    python_hard = explanation["matches"][constraint_name]["hard"]
+    assert python_hard == -1  # oracle : ONE_HARD, un seul cours non placé
+
+    _, _, breakdown = score_course_placement([], [_rust_course(target_course.id, None, duration_minutes=60)])
+    assert breakdown.get(constraint_name, (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : le même cours, placé — plus de pénalité.
+    _, _, breakdown_placed = score_course_placement(
+        [_rust_ts(0, 1, 480)],
+        [_rust_course(target_course.id, 0, duration_minutes=60)],
+    )
+    assert breakdown_placed.get(constraint_name, (0, 0, 0))[:2] == (0, 0)
 
 
 # =====================================================================================

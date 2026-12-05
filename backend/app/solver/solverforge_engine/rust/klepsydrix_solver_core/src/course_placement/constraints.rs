@@ -64,8 +64,44 @@ fn check_teacher_overlap(c1_teacher_ids: &[usize], c2_teacher_ids: &[usize]) -> 
     c1_teacher_ids.iter().any(|t1| c2_teacher_ids.contains(t1))
 }
 
+/// Miroir exact de `constraints.py::_check_non_teaching_staff_overlap` — fonction séparée de
+/// `check_teacher_overlap` ci-dessus (identique en substance) pour la même raison que côté Python :
+/// mirroir 1:1 de deux fonctions distinctes du fichier source, pas de généralisation Rust-side qui
+/// s'écarterait de l'original.
+fn check_non_teaching_staff_overlap(c1_staff_ids: &[usize], c2_staff_ids: &[usize]) -> bool {
+    c1_staff_ids.iter().any(|s1| c2_staff_ids.contains(s1))
+}
+
+/// Miroir de `constraints.py::_course_overlaps_break_boundary` — signature scalaire (mêmes
+/// raisons que `hierarchy_overlap`/`courses_overlap_in_time` ci-dessus) ; le `course.timeslot is
+/// None` du Python est géré structurellement par la jointure contre `Schedule::timeslots()` (voir
+/// `course_break_overlap` plus bas), pas répété ici.
+fn course_overlaps_break_boundary(
+    forbid_break_overlap: bool,
+    start: i64,
+    duration_minutes: i64,
+    morning_break_minutes: Option<i64>,
+    afternoon_break_minutes: Option<i64>,
+) -> bool {
+    if !forbid_break_overlap {
+        return false;
+    }
+    let end = start + duration_minutes;
+    if let Some(morning) = morning_break_minutes {
+        if start < morning && morning < end {
+            return true;
+        }
+    }
+    if let Some(afternoon) = afternoon_break_minutes {
+        if start < afternoon && afternoon < end {
+            return true;
+        }
+    }
+    false
+}
+
 use solverforge::prelude::*;
-use solverforge::stream::joiner::equal_on;
+use solverforge::stream::joiner::{equal_bi, equal_on};
 use solverforge::stream::relational::{operator::Pair, Leaf};
 
 use crate::course_placement::domain::{Course, Schedule, Timeslot};
@@ -130,7 +166,114 @@ pub fn teacher_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore>
         .named("Teacher conflict")
 }
 
+/// Miroir de `constraints.py::non_teaching_staff_conflict` — copie structurelle exacte de
+/// `teacher_conflict` ci-dessus (même jointure, mêmes 6 filtres), seul le dernier filtre change
+/// (`check_non_teaching_staff_overlap` au lieu de `check_teacher_overlap`) — même duplication que
+/// côté Python (les deux contraintes sont déjà, dans `constraints.py`, des quasi-copier-coller
+/// l'une de l'autre).
+pub fn non_teaching_staff_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |left: &Course, right: &Course| left.id < right.id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
+            left_ts.day_of_week == right_ts.day_of_week
+                && weeks_overlap(&left.week_type, &right.week_type)
+                && periods_overlap(left.period_mask, right.period_mask)
+                && hierarchy_overlap(
+                    left.id as i64, left.parent_id.map(|p| p as i64),
+                    right.id as i64, right.parent_id.map(|p| p as i64),
+                )
+                && courses_overlap_in_time(
+                    Some(left_ts.minutes_from_midnight), left.duration_minutes,
+                    Some(right_ts.minutes_from_midnight), right.duration_minutes,
+                )
+                && check_non_teaching_staff_overlap(&left.non_teaching_staff_ids, &right.non_teaching_staff_ids)
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Non-teaching staff conflict")
+}
+
+/// Miroir de `constraints.py::course_day_overflow` — jointure unique Course→Timeslot (premier
+/// `.join()` d'une chaîne, donc closure de prédicat brute possible via `equal_bi`, pas besoin de
+/// `equal_on`/`Pair` ici). Le `course.timeslot is not None` du Python est géré structurellement
+/// par la jointure (un cours non placé ne matche aucun `Timeslot`).
+pub fn course_day_overflow() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            Schedule::timeslots(),
+            equal_bi(|c: &Course| c.timeslot_idx, |ts: &Timeslot| Some(ts.index)),
+        ))
+        .filter(|course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight + course.duration_minutes > ts.absolute_end_of_day
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Course day overflow")
+}
+
+/// Miroir de `constraints.py::course_break_overlap` — même jointure unique que
+/// `course_day_overflow` ci-dessus.
+pub fn course_break_overlap() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            Schedule::timeslots(),
+            equal_bi(|c: &Course| c.timeslot_idx, |ts: &Timeslot| Some(ts.index)),
+        ))
+        .filter(|course: &Course, ts: &Timeslot| {
+            course_overlaps_break_boundary(
+                course.forbid_break_overlap,
+                ts.minutes_from_midnight,
+                course.duration_minutes,
+                ts.morning_break_minutes,
+                ts.afternoon_break_minutes,
+            )
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Course break overlap")
+}
+
+/// Miroir de `constraints.py::penalize_unassigned_course` (Overconstrained Planning) — `ONE_HARD`,
+/// jamais bumpée (voir la note de politique de poids du fichier Python : le non-assigné doit
+/// toujours rester l'option la moins coûteuse face aux autres contraintes dures, toutes à
+/// `of_hard(1000)`). `for_each` inclut déjà les entités à variable de planification non assignée
+/// (`timeslot_idx: None`) sans configuration particulière côté `solverforge` — vérifié sur
+/// l'exemple `doc/quick_start/schedule.rs::unassigned` du crate, qui utilise le même motif
+/// (`for_each` + `filter(.is_none())`) sans `for_each_including_unassigned` dédié.
+pub fn penalize_unassigned_course() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|course: &Course| course.timeslot_idx.is_none())
+        .penalize(HardSoftScore::ONE_HARD)
+        .named("Pénaliser les cours non assignés (Overconstrained Planning)")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
-    (teacher_conflict(),)
+    (
+        penalize_unassigned_course(),
+        teacher_conflict(),
+        non_teaching_staff_conflict(),
+        course_day_overflow(),
+        course_break_overlap(),
+    )
 }

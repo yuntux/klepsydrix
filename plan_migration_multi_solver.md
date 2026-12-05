@@ -878,14 +878,45 @@ cross join of an entity source with a fact source" de `tests/planning_id_constra
 roster.rs` du crate `solverforge` ; au-delà du tout premier `.join()` d'une chaîne, seule la
 famille `equal_on`/`filtering_on`, à fonction de clé sur la "row" `Pair`/`Leaf` accumulée, est
 supportée — une closure de prédicat brute à arité aplatie ne l'est plus). Suite complète toujours
-verte après cette correction (990 tests). Reste le premier travail du prochain incrément : porter
-les ~34 contraintes réelles restantes (chacune pourra désormais réutiliser `Timeslot` tel quel, et
-étoffer ses champs — `absolute_end_of_day`/`noon_boundary_minutes`/... — au fil des besoins), tout
-`classroom_assignment/` (pas démarré, dépend de COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs
-`solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_teacher_conflict` n'est
-qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification de
-la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée
-dans cette session — voir §2.3 point 1).
+verte après cette correction (990 tests).
+
+**Correction de comptage** : "~34 contraintes restantes" (ci-dessus) était faux —
+`grep -c "as_constraint(" constraints.py` donne **62** contraintes réelles au total dans ce seul
+fichier (hors `room_constraints.py`/CLASSROOM_ASSIGNMENT), jamais recompté depuis la première
+estimation. **4 nouvelles portées** dans cet incrément, toutes vérifiées par test différentiel
+(`test_solver.py`, suite verte 994 tests) :
+- `penalize_unassigned_course` (Overconstrained Planning, `ONE_HARD`) — unaire, `for_each` inclut
+  nativement les entités à variable non assignée côté `solverforge` (pas de
+  `for_each_including_unassigned` à part, vérifié sur `doc/quick_start/schedule.rs::unassigned`) ;
+  oracle `explain_timetable_score` (seule contrainte de ce lot sur un cours RÉELLEMENT non placé en
+  base, pas une simulation heatmap).
+- `non_teaching_staff_conflict` — copie structurelle exacte de `teacher_conflict`, même motif de
+  jointure, nouveau champ `Course::non_teaching_staff_ids`.
+- `course_day_overflow`/`course_break_overlap` — jointure UNIQUE Course→Timeslot (`equal_bi`
+  direct, pas besoin d'`equal_on`/`Pair` : c'est le premier `.join()` de leur chaîne), nouveaux
+  champs `Timeslot::{absolute_end_of_day, morning_break_minutes, afternoon_break_minutes}` et
+  `Course::forbid_break_overlap`.
+
+La fonction de vérification ad hoc a été généralisée : `score_teacher_conflict` (une seule
+contrainte, un `Timeslot` par cours) devient `score_course_placement` (toutes les contraintes
+actives de `define_constraints`, `Timeslot`s et `Course`s séparés — un `Timeslot` peut être partagé
+par plusieurs cours, comme le vrai domaine), qui retourne un score PAR CONTRAINTE
+(`{nom: (hard, soft, match_count)}`, même structure que les `reasons`/`matches` déjà exposés côté
+Python) — nécessaire dès que plusieurs contraintes sont actives simultanément : comparer les totaux
+bruts masquerait les interférences (un cours non placé pour tester `teacher_conflict` est aussi vu
+par `penalize_unassigned_course`).
+
+Reste donc, pour COURSE_PLACEMENT : ~57 contraintes réelles (division_conflict et group_link_conflict
+suivent le même motif pair-join déjà établi ; les contraintes `teacher_max_*`/`division_max_*`
+groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/
+nurses/shift.rs` — ce qui demandera un nouveau motif ; les contraintes `course_to_course_*`/
+`subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore
+abordées). Reste aussi, toujours pas démarré : tout `classroom_assignment/` (dépend de
+COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs `solverforge_engine/*.py` avec un vrai
+`build_problem`/`run_solve` — `score_course_placement` n'est qu'une fonction de scoring ad hoc pour
+la vérification, pas l'adaptateur réel), et la vérification de la compatibilité
+`wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée dans cette session
+— voir §2.3 point 1).
 
 **Erreur corrigée (budget de résolution figé en dur)** : `Schedule` avait reçu un
 `#[planning_solution(..., solver_toml = "solver.toml")]` avec `seconds_spent_limit = 5` codé en dur

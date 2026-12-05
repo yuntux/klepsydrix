@@ -3,53 +3,69 @@
 //! §2.2 point 2, "cas particulier" des fonctions pures sans DB) — zéro logique ici, relais direct
 //! vers `klepsydrix_solver_core::course_placement`.
 
+use std::collections::HashMap;
+
 use pyo3::prelude::*;
 
 use klepsydrix_solver_core::course_placement::{Course, Schedule, Timeslot};
 use solverforge::analyze;
 
-/// Score un `Schedule` minimal (une seule contrainte réelle portée pour l'instant, voir
-/// `klepsydrix_solver_core::course_placement::teacher_conflict`) à partir d'une liste de cours
-/// décrits par tuples scalaires — PAS encore le vrai `build_problem` (celui-ci viendra une fois
+/// Score un `Schedule` (toutes les contraintes réelles portées à date, voir
+/// `klepsydrix_solver_core::course_placement::define_constraints`) à partir de tuples scalaires
+/// `Timeslot`/`Course` — PAS encore le vrai `build_problem` (celui-ci viendra une fois
 /// `course_placement_common.gather_course_placement_data` câblé sur ce crate, §2.1.b). Appelée
-/// pour l'instant directement par un test paramétré de `test_solver.py`, à la même manière que
-/// les 5 fonctions pures ci-dessous (§2.2 point 2/3).
+/// pour l'instant directement par les tests différentiels de `test_solver.py` (plan_migration_
+/// multi_solver.md §2.2 point 2/3), qui comparent chaque contrainte au score Timefold équivalent
+/// (`calculate_course_heatmap`/`explain_timetable_score`).
 ///
-/// `day_of_week`/`minutes_from_midnight` restent le format d'entrée côté Python (un `Timeslot`
-/// scalaire par cours, par simplicité d'appel depuis le test) : chaque cours ayant les deux
-/// renseignés obtient ici son propre `Timeslot` (un seul cours par créneau — suffisant pour cette
-/// fonction de vérification ad hoc) ; un cours sans créneau (`None`) reste `timeslot_idx: None`,
-/// donc non placé, comme côté Python.
+/// Retourne `(hard_total, soft_total, par_contrainte)`, `par_contrainte` étant un dict Python
+/// `{nom_contrainte: (hard, soft, nombre_de_matches)}` — même structure que les `reasons`/
+/// `matches` déjà exposés côté Python (`calculate_course_heatmap`/`explain_timetable_score`), pour
+/// qu'un test puisse aller chercher directement la contrainte qu'il vérifie sans que les autres
+/// contraintes actives n'interfèrent dans l'assertion.
+///
+/// `timeslots`/`courses` restent des tuples explicites (pas de struct nommée exposée à PyO3) : un
+/// `Timeslot` est maintenant partagé entre plusieurs cours (comme le vrai domaine), donc
+/// `Course.timeslot_idx` référence un INDEX dans `timeslots` (pas de `Timeslot` recréé par cours
+/// comme l'ancienne version de cette fonction, `score_teacher_conflict`).
 #[pyfunction]
-fn score_teacher_conflict(
-    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Option<i64>, Option<i64>)>,
-) -> (i64, i64) {
-    let mut timeslots = Vec::new();
+fn score_course_placement(
+    timeslots: Vec<(usize, i64, i64, i64, Option<i64>, Option<i64>)>,
+    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Vec<usize>, bool, Option<usize>)>,
+) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
+    let timeslots = timeslots
+        .into_iter()
+        .map(|(index, day_of_week, minutes_from_midnight, absolute_end_of_day, morning_break_minutes, afternoon_break_minutes)| Timeslot {
+            index,
+            day_of_week,
+            minutes_from_midnight,
+            absolute_end_of_day,
+            morning_break_minutes,
+            afternoon_break_minutes,
+        })
+        .collect();
     let courses = courses
         .into_iter()
-        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, day_of_week, minutes_from_midnight)| {
-            let timeslot_idx = match (day_of_week, minutes_from_midnight) {
-                (Some(day_of_week), Some(minutes_from_midnight)) => {
-                    let index = timeslots.len();
-                    timeslots.push(Timeslot { index, day_of_week, minutes_from_midnight });
-                    Some(index)
-                }
-                _ => None,
-            };
-            Course {
-                id,
-                parent_id,
-                duration_minutes,
-                period_mask,
-                week_type,
-                teacher_ids,
-                timeslot_idx,
-            }
+        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, non_teaching_staff_ids, forbid_break_overlap, timeslot_idx)| Course {
+            id,
+            parent_id,
+            duration_minutes,
+            period_mask,
+            week_type,
+            teacher_ids,
+            non_teaching_staff_ids,
+            forbid_break_overlap,
+            timeslot_idx,
         })
         .collect();
     let schedule = Schedule { timeslots, courses, score: None };
     let analysis = analyze(&schedule);
-    (analysis.score.hard(), analysis.score.soft())
+    let breakdown = analysis
+        .constraints
+        .into_iter()
+        .map(|c| (c.name, (c.score.hard(), c.score.soft(), c.match_count)))
+        .collect();
+    (analysis.score.hard(), analysis.score.soft(), breakdown)
 }
 
 #[pyfunction]
@@ -79,6 +95,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(periods_overlap, m)?)?;
     m.add_function(wrap_pyfunction!(hierarchy_overlap, m)?)?;
     m.add_function(wrap_pyfunction!(courses_overlap_in_time, m)?)?;
-    m.add_function(wrap_pyfunction!(score_teacher_conflict, m)?)?;
+    m.add_function(wrap_pyfunction!(score_course_placement, m)?)?;
     Ok(())
 }

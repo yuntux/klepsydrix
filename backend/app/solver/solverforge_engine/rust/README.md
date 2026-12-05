@@ -45,21 +45,27 @@ PYO3_PYTHON=../../../../.venv/bin/python cargo check --workspace
   valider le pipeline Rust → PyO3 → Python de bout en bout (§2.2 point 2, "cas particulier").
   Vérifiées par paramétrisation des 5 tests existants de `test_solver.py` (`[python]`/`[rust]`),
   jamais par un nouveau test Rust.
-- ✅ `course_placement::teacher_conflict` — première contrainte RÉELLE portée, écrite avec le DSL
-  `ConstraintFactory` du vrai crate `solverforge` (self-join + 5 filtres, miroir de
-  `constraints.py::teacher_conflict`). `Timeslot` est un vrai `#[problem_fact]` séparé référencé
-  par `Course::timeslot_idx` (comme la vraie `PlanningCourse.timeslot` côté Python) — résolu de
-  chaque côté par une jointure `equal_on` contre `Schedule::timeslots()` (voir le docstring de
-  `domain.rs`/`constraints.rs`). Vérifiée par `klepsydrix_solver_py.score_teacher_conflict`
-  comparé à `calculate_course_heatmap` côté Python (`test_teacher_conflict_matches_rust_port`).
-- ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` (~34 contraintes Timefold
-  restantes de `timefold_engine/constraints.py`) — pas encore portées. `Timeslot` n'a pour l'instant
-  que `day_of_week`/`minutes_from_midnight` (les seuls champs utilisés par `teacher_conflict`) — à
-  étoffer (`absolute_end_of_day`, `noon_boundary_minutes`, ...) au fil des prochaines contraintes.
+- ✅ `course_placement::{penalize_unassigned_course, teacher_conflict, non_teaching_staff_conflict,
+  course_day_overflow, course_break_overlap}` — 5 contraintes RÉELLES portées, écrites avec le DSL
+  `ConstraintFactory` du vrai crate `solverforge`. `Timeslot` est un vrai `#[problem_fact]` séparé
+  référencé par `Course::timeslot_idx` (comme la vraie `PlanningCourse.timeslot` côté Python) —
+  résolu via jointure (`equal_bi` pour le premier `.join()` d'une chaîne, `equal_on`/`Pair` au-delà,
+  voir le docstring de `domain.rs`/`constraints.rs`). Vérifiées par
+  `klepsydrix_solver_py.score_course_placement` (toutes les contraintes actives, score PAR
+  CONTRAINTE) comparé à `calculate_course_heatmap`/`explain_timetable_score` côté Python
+  (`test_*_matches_rust_port` de `test_solver.py`).
+- ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
+  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
+  d'une version antérieure de ce fichier était fausse), ~57 restantes. `division_conflict`/
+  `group_link_conflict` suivent des motifs déjà établis (pair-join, resp. un 3ᵉ join sur
+  `PlanningClassPartLink`) ; les contraintes `teacher_max_*`/`division_max_*` (groupement par
+  demi-journée) demanderont le motif `IndexedPresence`/`group_by` (voir `tests/readme_examples/
+  nurses/shift.rs` du crate) ; les contraintes `course_to_course_*`/`subject_*` dépendent de
+  `PlanningCourseToCourseConstraint`/logique chronologique, pas encore abordées.
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code
   Python qui implémenterait le contrat `SolverEngine` côté SolverForge, avec un vrai `build_problem`
   branché sur `course_placement_common.gather_course_placement_data`, et un vrai `run_solve` via
-  `SolverManager`) — pas encore écrits ; `score_teacher_conflict` n'est qu'une fonction de scoring
+  `SolverManager`) — pas encore écrits ; `score_course_placement` n'est qu'une fonction de scoring
   ad hoc pour la vérification, pas le futur `build_problem`/`run_solve` réels.

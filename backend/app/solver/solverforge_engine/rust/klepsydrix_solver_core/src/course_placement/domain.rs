@@ -3,26 +3,22 @@
 //! sont portées, en utilisant les macros du vrai crate `solverforge` (pas des structs maison —
 //! voir §0 "Correction majeure").
 //!
-//! **Portage délibérément incomplet pour l'instant** : seuls les champs nécessaires à la première
-//! contrainte réelle portée (`teacher_conflict`, voir constraints.rs) existent.
+//! **Portage délibérément incomplet pour l'instant** : seuls les champs nécessaires aux
+//! contraintes réelles déjà portées existent (voir constraints.rs).
 //!
 //! `Timeslot` est un `#[problem_fact]` séparé, référencé par `Course::timeslot_idx` (planning
 //! variable dont la plage de valeurs est `Schedule::timeslots`, voir `#[planning_variable]`
 //! ci-dessous) — comme la vraie `PlanningCourse.timeslot: PlanningTimeslot` côté Python
-//! (`timefold_engine/constraints.py`), contrairement à une version antérieure de ce fichier qui
-//! gardait `day_of_week`/`minutes_from_midnight` en champs plats directement sur `Course` (une
-//! simplification délibérée, levée dans cet incrément). `Timeslot.index` doit rester égal à la
-//! position de l'élément dans `Schedule::timeslots` : c'est ce que `value_range_provider` expose
-//! comme plage de valeurs pour `timeslot_idx`, et c'est la clé utilisée par les contraintes pour
-//! résoudre l'index en faits réels (`joiner::equal_bi`/`equal_on`, voir constraints.rs et
+//! (`timefold_engine/constraints.py`). `Timeslot.index` doit rester égal à la position de
+//! l'élément dans `Schedule::timeslots` : c'est ce que `value_range_provider` expose comme plage
+//! de valeurs pour `timeslot_idx`, et c'est la clé utilisée par les contraintes pour résoudre
+//! l'index en faits réels (`joiner::equal_bi`/`equal_on`, voir constraints.rs et
 //! `tests/planning_id_constraint_analysis/roster.rs` du crate `solverforge`, motif "Keyed cross
 //! join of an entity source with a fact source").
 //!
-//! Seuls `day_of_week`/`minutes_from_midnight` sont portés sur `Timeslot` pour l'instant (champs
-//! nécessaires à `teacher_conflict`) — la vraie `PlanningTimeslot` Python a aussi
-//! `absolute_end_of_day`/`noon_boundary_minutes`/`morning_break_minutes`/`afternoon_break_minutes`,
-//! à ajouter au fil des prochaines contraintes qui en ont besoin (même discipline qu'ailleurs dans
-//! ce portage : pas de champ ajouté avant sa première contrainte consommatrice).
+//! `absolute_end_of_day`/`morning_break_minutes`/`afternoon_break_minutes` ajoutés à `Timeslot`
+//! pour `course_day_overflow`/`course_break_overlap` — `noon_boundary_minutes` de la vraie
+//! `PlanningTimeslot` reste absent (pas encore de contrainte consommatrice portée).
 
 use solverforge::prelude::*;
 
@@ -34,6 +30,9 @@ pub struct Timeslot {
     pub index: usize,
     pub day_of_week: i64,
     pub minutes_from_midnight: i64,
+    pub absolute_end_of_day: i64,
+    pub morning_break_minutes: Option<i64>,
+    pub afternoon_break_minutes: Option<i64>,
 }
 
 #[planning_entity]
@@ -45,6 +44,8 @@ pub struct Course {
     pub period_mask: i64,
     pub week_type: String,
     pub teacher_ids: Vec<usize>,
+    pub non_teaching_staff_ids: Vec<usize>,
+    pub forbid_break_overlap: bool,
 
     #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]
     pub timeslot_idx: Option<usize>,
