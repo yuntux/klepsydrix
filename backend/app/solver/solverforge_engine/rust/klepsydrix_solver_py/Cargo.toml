@@ -1,0 +1,12 @@
+[package]
+name = "klepsydrix_solver_py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "klepsydrix_solver_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+klepsydrix_solver_core = { path = "../klepsydrix_solver_core" }
+pyo3 = { version = "0.22", features = ["extension-module"] }

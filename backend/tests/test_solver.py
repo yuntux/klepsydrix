@@ -2200,8 +2200,22 @@ def test_solver_time_limit_stays_dynamic_despite_cached_factory(db_session: Sess
 # `classroom.id`, pas une fonction dédiée puisque c'est la @PlanningVariable résolue).
 # =====================================================================================
 
-def test_weeks_overlap_matrix():
-    from backend.app.solver.timefold_engine.constraints import weeks_overlap
+# Les 5 fonctions pures ci-dessous (weeks_overlap, periods_overlap, hierarchy_overlap,
+# _courses_overlap_in_time, _rooms_overlap) ont été portées en Rust en premier — voir
+# plan_migration_multi_solver.md §2.2 point 2 ("cas particulier" des fonctions pures sans DB) :
+# zéro test Rust natif écrit pour les reproduire, ces 5 tests existants sont simplement
+# PARAMÉTRÉS pour appeler, en plus de la fonction Python, l'équivalent exposé par
+# `klepsydrix_solver_py` (module compilé depuis solverforge_engine/rust/, voir son README) — même
+# assertions, même valeurs attendues, aucune duplication.
+_ENGINE_IDS = ["python", "rust"]
+
+
+@pytest.mark.parametrize("engine", _ENGINE_IDS)
+def test_weeks_overlap_matrix(engine):
+    if engine == "python":
+        from backend.app.solver.timefold_engine.constraints import weeks_overlap
+    else:
+        from klepsydrix_solver_py import weeks_overlap
     assert weeks_overlap("W", "A") is True   # W chevauche tout
     assert weeks_overlap("A", "W") is True   # symétrique
     assert weeks_overlap("W", "W") is True
@@ -2211,8 +2225,12 @@ def test_weeks_overlap_matrix():
     assert weeks_overlap("B", "A") is False  # symétrique
 
 
-def test_periods_overlap_matrix():
-    from backend.app.solver.timefold_engine.constraints import periods_overlap
+@pytest.mark.parametrize("engine", _ENGINE_IDS)
+def test_periods_overlap_matrix(engine):
+    if engine == "python":
+        from backend.app.solver.timefold_engine.constraints import periods_overlap
+    else:
+        from klepsydrix_solver_py import periods_overlap
     assert periods_overlap(0, 0) is True          # aucune période précisée des deux côtés = chevauche tout
     assert periods_overlap(0, 0b101) is True       # masque à 0 = "toutes les périodes", côté gauche
     assert periods_overlap(0b101, 0) is True       # symétrique
@@ -2221,60 +2239,85 @@ def test_periods_overlap_matrix():
     assert periods_overlap(0b011, 0b110) is True   # intersection partielle (bit commun 0b010)
 
 
-def test_hierarchy_overlap_matrix():
+def _python_hierarchy_overlap(c1_id, c1_parent_id, c2_id, c2_parent_id):
+    """Adapte la fonction Python (objets PlanningCourse) à la même signature scalaire que
+    l'équivalent Rust, pour que les deux variantes du test ci-dessous partagent exactement les
+    mêmes assertions."""
+    from backend.app.solver.timefold_engine.constraints import hierarchy_overlap, PlanningCourse
+    c1 = PlanningCourse(id=c1_id, duration_minutes=30, parent_id=c1_parent_id)
+    c2 = PlanningCourse(id=c2_id, duration_minutes=30, parent_id=c2_parent_id)
+    return hierarchy_overlap(c1, c2)
+
+
+@pytest.mark.parametrize("engine", _ENGINE_IDS)
+def test_hierarchy_overlap_matrix(engine):
     """Comportement de la fonction pure elle-même, indépendamment de son inertie constatée dans
     COURSE_PLACEMENT (voir le commentaire de section ci-dessus) — un futur appelant qui
     construirait des PlanningCourse avec parent_id renseigné doit pouvoir compter sur cette
     sémantique."""
-    from backend.app.solver.timefold_engine.constraints import hierarchy_overlap, PlanningCourse
-    parent = PlanningCourse(id=1, duration_minutes=30)
-    child1 = PlanningCourse(id=2, duration_minutes=30, parent_id=1)
-    child2 = PlanningCourse(id=3, duration_minutes=30, parent_id=1)
-    unrelated = PlanningCourse(id=4, duration_minutes=30)
-    other_family_child = PlanningCourse(id=5, duration_minutes=30, parent_id=99)
+    if engine == "python":
+        hierarchy_overlap = _python_hierarchy_overlap
+    else:
+        from klepsydrix_solver_py import hierarchy_overlap
 
-    assert hierarchy_overlap(parent, child1) is False        # parent / son propre enfant : exclu
-    assert hierarchy_overlap(child1, parent) is False        # symétrique
-    assert hierarchy_overlap(child1, child2) is False        # fratrie (même parent) : exclu
-    assert hierarchy_overlap(parent, unrelated) is True       # aucun lien : pas exclu
-    assert hierarchy_overlap(child1, other_family_child) is True  # enfants de parents différents : pas exclu
+    # parent id=1 (parent_id=None), child1 id=2 (parent_id=1), child2 id=3 (parent_id=1),
+    # unrelated id=4 (parent_id=None), other_family_child id=5 (parent_id=99).
+    assert hierarchy_overlap(1, None, 2, 1) is False        # parent / son propre enfant : exclu
+    assert hierarchy_overlap(2, 1, 1, None) is False        # symétrique
+    assert hierarchy_overlap(2, 1, 3, 1) is False           # fratrie (même parent) : exclu
+    assert hierarchy_overlap(1, None, 4, None) is True      # aucun lien : pas exclu
+    assert hierarchy_overlap(2, 1, 5, 99) is True           # enfants de parents différents : pas exclu
 
 
-def test_courses_overlap_in_time_matrix():
+def _python_courses_overlap_in_time(c1_start, c1_duration, c2_start, c2_duration):
+    """Même raisonnement que _python_hierarchy_overlap ci-dessus : adapte la fonction Python
+    (objets PlanningCourse/PlanningTimeslot) à la signature scalaire de l'équivalent Rust."""
     from backend.app.solver.timefold_engine.constraints import _courses_overlap_in_time, PlanningCourse, PlanningTimeslot
-    ts1 = PlanningTimeslot(id=1, day_of_week=1, minutes_from_midnight=480, absolute_end_of_day=1080, noon_boundary_minutes=720)
-    ts_overlap = PlanningTimeslot(id=2, day_of_week=1, minutes_from_midnight=510, absolute_end_of_day=1080, noon_boundary_minutes=720)   # 510-570 chevauche 480-540
-    ts_contiguous = PlanningTimeslot(id=3, day_of_week=1, minutes_from_midnight=540, absolute_end_of_day=1080, noon_boundary_minutes=720)  # 540-600, juste après la fin de ts1 (borne stricte)
-    c_none = PlanningCourse(id=1, duration_minutes=60)  # timeslot=None
-    c1 = PlanningCourse(id=2, duration_minutes=60, timeslot=ts1)
-    c_overlap = PlanningCourse(id=3, duration_minutes=60, timeslot=ts_overlap)
-    c_contiguous = PlanningCourse(id=4, duration_minutes=60, timeslot=ts_contiguous)
-
-    assert _courses_overlap_in_time(c_none, c1) is False        # pas de créneau = jamais de chevauchement
-    assert _courses_overlap_in_time(c1, c_none) is False        # symétrique
-    assert _courses_overlap_in_time(c1, c_overlap) is True      # 480-540 vs 510-570 : chevauche réellement
-    assert _courses_overlap_in_time(c1, c_contiguous) is False  # 480-540 vs 540-600 : contigu, bornes strictes
+    ts1 = PlanningTimeslot(id=1, day_of_week=1, minutes_from_midnight=c1_start, absolute_end_of_day=1080, noon_boundary_minutes=720) if c1_start is not None else None
+    ts2 = PlanningTimeslot(id=2, day_of_week=1, minutes_from_midnight=c2_start, absolute_end_of_day=1080, noon_boundary_minutes=720) if c2_start is not None else None
+    c1 = PlanningCourse(id=1, duration_minutes=c1_duration, timeslot=ts1)
+    c2 = PlanningCourse(id=2, duration_minutes=c2_duration, timeslot=ts2)
+    return _courses_overlap_in_time(c1, c2)
 
 
-def test_rooms_overlap_matrix():
+@pytest.mark.parametrize("engine", _ENGINE_IDS)
+def test_courses_overlap_in_time_matrix(engine):
+    if engine == "python":
+        courses_overlap_in_time = _python_courses_overlap_in_time
+    else:
+        from klepsydrix_solver_py import courses_overlap_in_time
+
+    # c1 : start=480, dur=60 (480-540). c_overlap : start=510 (510-570, chevauche réellement).
+    # c_contiguous : start=540 (540-600, juste après la fin de c1 — borne stricte).
+    assert courses_overlap_in_time(None, 60, 480, 60) is False  # pas de créneau = jamais de chevauchement
+    assert courses_overlap_in_time(480, 60, None, 60) is False  # symétrique
+    assert courses_overlap_in_time(480, 60, 510, 60) is True    # 480-540 vs 510-570 : chevauche réellement
+    assert courses_overlap_in_time(480, 60, 540, 60) is False   # 480-540 vs 540-600 : contigu, bornes strictes
+
+
+@pytest.mark.parametrize("engine", _ENGINE_IDS)
+def test_rooms_overlap_matrix(engine):
     """Pendant de test_courses_overlap_in_time_matrix pour room_constraints.py::_rooms_overlap —
     même style de test (chaque dimension isolée), mais fonction à arguments scalaires (pas
     d'objets PlanningCourse/PlanningTimeslot dans ce domaine, voir sa docstring)."""
-    from backend.app.solver.timefold_engine.room_constraints import _rooms_overlap
+    if engine == "python":
+        from backend.app.solver.timefold_engine.room_constraints import _rooms_overlap as rooms_overlap
+    else:
+        from klepsydrix_solver_py import rooms_overlap
     # Jour différent : jamais de chevauchement, quel que soit le reste.
-    assert _rooms_overlap(1, "W", 0, 480, 60, 2, "W", 0, 480, 60) is False
+    assert rooms_overlap(1, "W", 0, 480, 60, 2, "W", 0, 480, 60) is False
     # Même jour, semaines disjointes (A vs B).
-    assert _rooms_overlap(1, "A", 0, 480, 60, 1, "B", 0, 480, 60) is False
+    assert rooms_overlap(1, "A", 0, 480, 60, 1, "B", 0, 480, 60) is False
     # Même jour, semaines communes (W chevauche tout).
-    assert _rooms_overlap(1, "W", 0, 480, 60, 1, "A", 0, 480, 60) is True
+    assert rooms_overlap(1, "W", 0, 480, 60, 1, "A", 0, 480, 60) is True
     # Même jour/semaine, périodes disjointes.
-    assert _rooms_overlap(1, "W", 0b001, 480, 60, 1, "W", 0b010, 480, 60) is False
+    assert rooms_overlap(1, "W", 0b001, 480, 60, 1, "W", 0b010, 480, 60) is False
     # Même jour/semaine, périodes communes (masque à 0 = toutes).
-    assert _rooms_overlap(1, "W", 0, 480, 60, 1, "W", 0b010, 480, 60) is True
+    assert rooms_overlap(1, "W", 0, 480, 60, 1, "W", 0b010, 480, 60) is True
     # Même jour/semaine/période, horaires disjoints.
-    assert _rooms_overlap(1, "W", 0, 480, 60, 1, "W", 0, 540, 60) is False
+    assert rooms_overlap(1, "W", 0, 480, 60, 1, "W", 0, 540, 60) is False
     # Même jour/semaine/période, horaires qui se chevauchent réellement.
-    assert _rooms_overlap(1, "W", 0, 480, 60, 1, "W", 0, 510, 60) is True
+    assert rooms_overlap(1, "W", 0, 480, 60, 1, "W", 0, 510, 60) is True
 
 
 # =====================================================================================

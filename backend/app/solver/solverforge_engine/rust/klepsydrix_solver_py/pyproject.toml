@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1,<2"]
+build-backend = "maturin"
+
+[project]
+name = "klepsydrix_solver_py"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.maturin]
+# Nom du module importable côté Python — cohérent avec [lib].name dans Cargo.toml.
+module-name = "klepsydrix_solver_py"

@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "klepsydrix_solver_core",
+    "klepsydrix_solver_py",
+    "klepsydrix_solver_wasm",
+]
+
+# Un seul emplacement pour la version/l'édition des 3 crates — évite de les faire dériver
+# silencieusement l'une de l'autre (plan_migration_multi_solver.md §2.3).
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

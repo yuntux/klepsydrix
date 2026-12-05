@@ -1,0 +1,14 @@
+[package]
+name = "klepsydrix_solver_wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Squelette vide (plan_migration_multi_solver.md §2.3) : son contenu réel attend qu'un navigateur
+# exécute effectivement ce code — ne pas construire le protocole postMessage/Web Worker avant que
+# le besoin soit confirmé. Exister dès maintenant garantit que la structure du workspace à 3 crates
+# n'aura jamais à bouger plus tard.
+[dependencies]
+wasm-bindgen = "0.2"
