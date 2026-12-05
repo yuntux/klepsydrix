@@ -792,6 +792,24 @@ du GIL comprise), ces deux fichiers ne doivent contenir aucune autre logique.
 
 ### 2.2 Portage méthodique de `constraints.py`/`room_constraints.py` en Rust — zéro régression
 
+**Statut (exécuté)** : §2.1.a (extraction de `course_placement_common.py::gather_course_placement_data`,
+suite complète verte, 984 tests) ✅. §2.3 point 1 (workspace Cargo à 3 crates sous
+`solverforge_engine/rust/`, voir son `README.md` pour le détail) ✅. Les 5 fonctions pures listées
+au point 2 ci-dessous (`weeks_overlap`, `periods_overlap`, `hierarchy_overlap`,
+`_courses_overlap_in_time`, `_rooms_overlap`) sont portées et vérifiées par paramétrisation
+(`test_solver.py`, 989 tests : 984 + 5 variantes `[rust]`) ✅ — `maturin develop` installe le module
+`klepsydrix_solver_py` dans `backend/.venv`. **Tout le reste reste à faire** : les ~35 contraintes
+réelles de `constraints.py` (`domain.rs`/`constraints.rs` de `course_placement/` encore vides au-delà
+des 5 fonctions pures), tout `classroom_assignment/` (pas démarré, dépend de COURSE_PLACEMENT
+terminé), §2.1.b (les deux adaptateurs `solverforge_engine/*.py` eux-mêmes — n'ont de sens qu'une
+fois `domain.rs` existe), et surtout **l'algorithme de résolution lui-même** (construction
+heuristic + recherche locale) côté Rust, jamais encore conçu au-delà du contrat `SolverEngine` —
+porter les CONTRAINTES (scoring) ne suffit pas à obtenir un solveur, qui doit aussi explorer
+l'espace des solutions. Ce dernier point n'est pour l'instant couvert par aucune section de ce
+document et devra être spécifié avant de pouvoir porter la première contrainte dépendant du
+domaine (toutes les contraintes réelles manipulent des entités `PlanningCourse` dont
+`timeslot`/`week_type` sont choisis PAR le solveur, pas de simples faits).
+
 **Structure interne du crate, miroir des deux domaines** (voir §0) : `klepsydrix_solver_core/src/`
 se découpe en deux modules, `course_placement/` (miroir de `timefold_engine/constraints.py`) et
 `classroom_assignment/` (miroir de `timefold_engine/room_constraints.py`), chacun avec son propre
