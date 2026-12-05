@@ -12,8 +12,9 @@ solverforge::planning_model! {
 
     pub use constraints::{
         course_break_overlap, course_day_overflow, courses_overlap_in_time, division_conflict,
-        hierarchy_overlap, non_teaching_staff_conflict, penalize_unassigned_course,
-        periods_overlap, teacher_conflict, weeks_overlap,
+        hierarchy_overlap, leaf_classroom_conflict, leaf_classroom_unsuited,
+        non_teaching_staff_conflict, penalize_unassigned_course, periods_overlap,
+        teacher_conflict, weeks_overlap,
     };
-    pub use domain::{Course, Schedule, Timeslot};
+    pub use domain::{Course, Preference, Schedule, Timeslot};
 }

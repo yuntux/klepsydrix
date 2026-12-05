@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use pyo3::prelude::*;
 
-use klepsydrix_solver_core::course_placement::{Course, Schedule, Timeslot};
+use klepsydrix_solver_core::course_placement::{Course, Preference, Schedule, Timeslot};
 use solverforge::analyze;
 
 /// Score un `Schedule` (toutes les contraintes réelles portées à date, voir
@@ -29,9 +29,11 @@ use solverforge::analyze;
 /// `Course.timeslot_idx` référence un INDEX dans `timeslots` (pas de `Timeslot` recréé par cours
 /// comme l'ancienne version de cette fonction, `score_teacher_conflict`).
 #[pyfunction]
+#[pyo3(signature = (timeslots, courses, preferences=Vec::new()))]
 fn score_course_placement(
     timeslots: Vec<(usize, i64, i64, i64, Option<i64>, Option<i64>)>,
-    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Vec<usize>, Vec<usize>, bool, Option<usize>)>,
+    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, bool, Option<usize>)>,
+    preferences: Vec<(usize, String, usize, usize, String, String, i64)>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots
         .into_iter()
@@ -44,9 +46,21 @@ fn score_course_placement(
             afternoon_break_minutes,
         })
         .collect();
+    let preferences = preferences
+        .into_iter()
+        .map(|(id, resource_type, resource_id, timeslot_idx, preference_level, week_type, period_mask)| Preference {
+            id,
+            resource_type,
+            resource_id,
+            timeslot_idx,
+            preference_level,
+            week_type,
+            period_mask,
+        })
+        .collect();
     let courses = courses
         .into_iter()
-        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, non_teaching_staff_ids, division_ids, forbid_break_overlap, timeslot_idx)| Course {
+        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, non_teaching_staff_ids, division_ids, leaf_classroom_ids, forbid_break_overlap, timeslot_idx)| Course {
             id,
             parent_id,
             duration_minutes,
@@ -55,11 +69,12 @@ fn score_course_placement(
             teacher_ids,
             non_teaching_staff_ids,
             division_ids,
+            leaf_classroom_ids,
             forbid_break_overlap,
             timeslot_idx,
         })
         .collect();
-    let schedule = Schedule { timeslots, courses, score: None };
+    let schedule = Schedule { timeslots, preferences, courses, score: None };
     let analysis = analyze(&schedule);
     let breakdown = analysis
         .constraints

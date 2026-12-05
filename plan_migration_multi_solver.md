@@ -910,7 +910,18 @@ par `penalize_unassigned_course`).
 `non_teaching_staff_conflict`, nouveau champ `Course::division_ids`) — vérifiée par
 `test_division_conflict_matches_rust_port`, suite verte (995 tests).
 
-Reste donc, pour COURSE_PLACEMENT : ~56 contraintes réelles (`group_link_conflict`
+**`leaf_classroom_conflict`/`leaf_classroom_unsuited` portées** : la première, copie structurelle
+du même motif pair-join (nouveau champ `Course::leaf_classroom_ids`) ; la seconde introduit un
+second `#[problem_fact]` séparé, `Preference` (miroir de `PlanningPreference`), rejoint depuis
+`Course` via une jointure `equal_bi` PUIS `equal_on` (Course→Timeslot→Preference, 2 jointures en
+chaîne — `timeslot_idx` y réutilise le même espace d'index que `Course`/`Timeslot`, pas le
+`timeslot_id` BDD réel de l'original). Vérifiées en réutilisant les fixtures Python déjà
+existantes dans `test_solver.py` (`test_leaf_classroom_conflict_detects_same_room_same_slot`/
+`test_leaf_classroom_unsuited_penalizes_precise_room`, oracle `explain_timetable_score`, cours
+épinglés — pas de placement virtuel nécessaire ici, `validate_placement_conflicts` BR-001 ne
+couvre pas la salle). Suite verte (997 tests).
+
+Reste donc, pour COURSE_PLACEMENT : ~54 contraintes réelles (`group_link_conflict`
 suit un motif proche mais à 3 entités, `PlanningClassPartLink` compris, pas encore porté) ; les
 contraintes `teacher_max_*`/`division_max_*`
 groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/

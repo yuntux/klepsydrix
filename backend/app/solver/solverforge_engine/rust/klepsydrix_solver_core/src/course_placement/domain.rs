@@ -19,6 +19,15 @@
 //! `absolute_end_of_day`/`morning_break_minutes`/`afternoon_break_minutes` ajoutés à `Timeslot`
 //! pour `course_day_overflow`/`course_break_overlap` — `noon_boundary_minutes` de la vraie
 //! `PlanningTimeslot` reste absent (pas encore de contrainte consommatrice portée).
+//!
+//! `Preference` est un second `#[problem_fact]` séparé, miroir de la vraie `PlanningPreference`
+//! côté Python — `period_ids`/`id` de l'original restent absents (seul `period_mask` est
+//! consommé par les contraintes, comme pour `Course`/`PlanningCourse` ; `id` n'est utilisé par
+//! aucune contrainte, seul `#[planning_id]` compte ici). `timeslot_idx` y est un INDEX dans
+//! `Schedule::timeslots` (même espace que `Course::timeslot_idx`/`Timeslot::index`), PAS le
+//! `timeslot_id` (identifiant BDD réel) de l'original Python — cohérent avec le reste de ce
+//! portage, où `Timeslot::index` tient déjà lieu d'identifiant partout, le vrai mapping id BDD ->
+//! index restant un détail du futur `build_problem` réel (§2.1.b, pas encore écrit).
 
 use solverforge::prelude::*;
 
@@ -35,6 +44,18 @@ pub struct Timeslot {
     pub afternoon_break_minutes: Option<i64>,
 }
 
+#[problem_fact]
+pub struct Preference {
+    #[planning_id]
+    pub id: usize,
+    pub resource_type: String,
+    pub resource_id: usize,
+    pub timeslot_idx: usize,
+    pub preference_level: String,
+    pub week_type: String,
+    pub period_mask: i64,
+}
+
 #[planning_entity]
 pub struct Course {
     #[planning_id]
@@ -46,6 +67,7 @@ pub struct Course {
     pub teacher_ids: Vec<usize>,
     pub non_teaching_staff_ids: Vec<usize>,
     pub division_ids: Vec<usize>,
+    pub leaf_classroom_ids: Vec<usize>,
     pub forbid_break_overlap: bool,
 
     #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]
@@ -68,6 +90,9 @@ pub struct Course {
 pub struct Schedule {
     #[problem_fact_collection]
     pub timeslots: Vec<Timeslot>,
+
+    #[problem_fact_collection]
+    pub preferences: Vec<Preference>,
 
     #[planning_entity_collection]
     pub courses: Vec<Course>,

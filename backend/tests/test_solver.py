@@ -2342,9 +2342,14 @@ def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440
     return (index, day_of_week, minutes_from_midnight, absolute_end_of_day, morning_break_minutes, afternoon_break_minutes)
 
 
-def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), forbid_break_overlap=False):
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), leaf_classroom_ids=(), forbid_break_overlap=False):
     """Construit un tuple Course pour `klepsydrix_solver_py.score_course_placement`."""
-    return (id, parent_id, duration_minutes, period_mask, week_type, list(teacher_ids), list(non_teaching_staff_ids), list(division_ids), forbid_break_overlap, timeslot_idx)
+    return (id, parent_id, duration_minutes, period_mask, week_type, list(teacher_ids), list(non_teaching_staff_ids), list(division_ids), list(leaf_classroom_ids), forbid_break_overlap, timeslot_idx)
+
+
+def _rust_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
+    """Construit un tuple Preference pour `klepsydrix_solver_py.score_course_placement`."""
+    return (id, resource_type, resource_id, timeslot_idx, preference_level, week_type, period_mask)
 
 
 def test_teacher_conflict_matches_rust_port(db_session: Session):
@@ -2532,6 +2537,106 @@ def test_division_conflict_matches_rust_port(db_session: Session):
         ],
     )
     assert breakdown_no_conflict.get("Division conflict", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_leaf_classroom_conflict_matches_rust_port(db_session: Session):
+    """Même fixture que `test_leaf_classroom_conflict_detects_same_room_same_slot` ci-dessus (deux
+    cours épinglés sur le même créneau, même salle-feuille, professeurs différents pour éviter
+    BR-001) — `explain_timetable_score` sur l'état réellement persisté plutôt qu'un placement
+    virtuel (heatmap), puisque rien ici n'est bloqué à la persistance (BR-001 ne couvre pas la
+    salle)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    t1 = Teacher.create(db_session, {"code": "T_LCC1R", "first_name": "Prof", "last_name": "LCC1R", "school_id": school.id})
+    t2 = Teacher.create(db_session, {"code": "T_LCC2R", "first_name": "Prof", "last_name": "LCC2R", "school_id": school.id})
+    room = Classroom.create(db_session, {"code": "R_LCCR", "name": "Room LCCR", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    db_session.commit()
+
+    c1 = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [t1.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    c2 = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [t2.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    CourseClassroomRequirement.create(db_session, {"course_id": c1.id, "classroom_id": room.id, "quantity": 1})
+    CourseClassroomRequirement.create(db_session, {"course_id": c2.id, "classroom_id": room.id, "quantity": 1})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Leaf classroom conflict"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(c1.id, 0, duration_minutes=30, teacher_ids=[t1.id], leaf_classroom_ids=[room.id]),
+            _rust_course(c2.id, 0, duration_minutes=30, teacher_ids=[t2.id], leaf_classroom_ids=[room.id]),
+        ],
+    )
+    assert breakdown.get("Leaf classroom conflict", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : salles-feuilles différentes — aucune intersection, aucun conflit.
+    other_room = Classroom.create(db_session, {"code": "R_LCCR2", "name": "Room LCCR2", "school_id": school.id})
+    _, _, breakdown_no_conflict = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(c1.id, 0, duration_minutes=30, teacher_ids=[t1.id], leaf_classroom_ids=[room.id]),
+            _rust_course(c2.id, 0, duration_minutes=30, teacher_ids=[t2.id], leaf_classroom_ids=[other_room.id]),
+        ],
+    )
+    assert breakdown_no_conflict.get("Leaf classroom conflict", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_leaf_classroom_unsuited_matches_rust_port(db_session: Session):
+    """Même fixture que `test_leaf_classroom_unsuited_penalizes_precise_room` ci-dessus (une
+    `ResourcePreference` Unsuited sur la salle-feuille exigée par le cours, au créneau où il est
+    épinglé)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_LCUR", "first_name": "Prof", "last_name": "LCUR", "school_id": school.id})
+    room = Classroom.create(db_session, {"code": "R_LCUR", "name": "Room LCUR", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    db_session.commit()
+
+    ResourcePreference.create(db_session, {
+        "resource_type": "Classroom", "resource_id": room.id, "timeslot_id": ts1.id,
+        "preference_level": "Unsuited", "week_type": "W",
+    })
+    course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    CourseClassroomRequirement.create(db_session, {"course_id": course.id, "classroom_id": room.id, "quantity": 1})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Leaf classroom unsuited"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [_rust_course(course.id, 0, duration_minutes=30, teacher_ids=[teacher.id], leaf_classroom_ids=[room.id])],
+        [_rust_pref(0, "Classroom", room.id, 0, "Unsuited", "W", 0)],
+    )
+    assert breakdown.get("Leaf classroom unsuited", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : même préférence, mais la salle-feuille exigée est différente de celle visée.
+    other_room = Classroom.create(db_session, {"code": "R_LCUR2", "name": "Room LCUR2", "school_id": school.id})
+    _, _, breakdown_no_match = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [_rust_course(course.id, 0, duration_minutes=30, teacher_ids=[teacher.id], leaf_classroom_ids=[other_room.id])],
+        [_rust_pref(0, "Classroom", room.id, 0, "Unsuited", "W", 0)],
+    )
+    assert breakdown_no_match.get("Leaf classroom unsuited", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):
