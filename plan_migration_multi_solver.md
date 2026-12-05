@@ -887,6 +887,21 @@ qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel)
 la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée
 dans cette session — voir §2.3 point 1).
 
+**Erreur corrigée (budget de résolution figé en dur)** : `Schedule` avait reçu un
+`#[planning_solution(..., solver_toml = "solver.toml")]` avec `seconds_spent_limit = 5` codé en dur
+dans ce fichier — erroné, et inutile dans l'immédiat : ni `solver_toml` ni `config` ne sont requis
+par la macro (confirmé en lisant `golden_solution_expansion_without_solver_toml_starts_from_defaults`
+dans `solverforge-macros`, qui montre `SolverConfig::default()` utilisé en leur absence), et rien
+n'est exécuté aujourd'hui qui les lirait (`score_teacher_conflict` n'appelle que
+`solverforge::analyze()`, un pur calcul de score sans aucune notion de terminaison). Plus
+fondamentalement, le budget de résolution n'est PAS une constante de compilation côté Klepsydrix :
+il est transmis dynamiquement à chaque appel via `engine_protocol.TerminationPolicy`
+(`run_solve(problem, policy, ...)`, voir §1.E). `solver_toml` retiré ; quand §2.1.b câblera le vrai
+`run_solve` sur `SolverManager`, la traduction `TerminationPolicy` → `SolverConfig` devra passer par
+l'attribut `config = "fn_name"` (fonction `fn(&Schedule, SolverConfig) -> SolverConfig`, motif de
+`tests/readme_examples/nurses/schedule.rs` du crate `solverforge`), jamais par un fichier TOML
+statique.
+
 **Structure interne du crate, miroir des deux domaines** (voir §0) : `klepsydrix_solver_core/src/`
 se découpe en deux modules, `course_placement/` (miroir de `timefold_engine/constraints.py`) et
 `classroom_assignment/` (miroir de `timefold_engine/room_constraints.py`), chacun avec son propre

@@ -50,7 +50,19 @@ pub struct Course {
     pub timeslot_idx: Option<usize>,
 }
 
-#[planning_solution(constraints = "define_constraints", solver_toml = "solver.toml")]
+// Ni `solver_toml` ni `config` : les deux sont optionnels (voir
+// `golden_solution_expansion_without_solver_toml_starts_from_defaults` dans le crate
+// `solverforge-macros`, qui confirme que `SolverConfig::default()` est utilisé en leur absence) et
+// aucun n'est consommé aujourd'hui — seul `solverforge::analyze()` est appelé pour l'instant (pur
+// calcul de score, zéro notion de terminaison). Un `solver.toml` à `seconds_spent_limit` figé en
+// dur a été ajouté puis retiré ici : erroné, car le budget de résolution n'est PAS une constante
+// de compilation côté Klepsydrix — il est transmis dynamiquement à chaque appel via
+// `engine_protocol.TerminationPolicy` (voir `run_solve(problem, policy, ...)`). Quand §2.1.b
+// câblera le vrai `run_solve` sur `SolverManager`, la traduction `TerminationPolicy` ->
+// `SolverConfig` devra passer par l'attribut `config = "fn_name"` (fonction `fn(&Schedule,
+// SolverConfig) -> SolverConfig`, voir `tests/readme_examples/nurses/schedule.rs` du crate
+// `solverforge`), pas par un fichier TOML statique.
+#[planning_solution(constraints = "define_constraints")]
 pub struct Schedule {
     #[problem_fact_collection]
     pub timeslots: Vec<Timeslot>,
