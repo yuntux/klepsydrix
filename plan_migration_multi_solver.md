@@ -133,6 +133,63 @@ fichier (`course_placement_adapter.py`, `classroom_assignment_adapter.py`), le p
 disparaît complètement (y compris pour l'ex-`room_solver_adapter.py`, décision prise d'aller jusqu'au
 bout de la cohérence plutôt que de garder cet alias historique court).
 
+**Correction majeure, après vérification directe du code source (pas une relecture du document —
+une découverte faite EN EXÉCUTANT la Phase 2)** : tout ce document traitait jusqu'ici `solverforge`
+comme un nom de projet à construire nous-mêmes à partir de zéro (inspiré de la discussion Gemini,
+traitée comme un brainstorming hypothétique — voir en particulier la "deuxième correction" du §1.E,
+qui argumentait sur une base spéculative). **C'est faux : `solverforge` est un VRAI crate Rust publié
+(crates.io, `github.com/SolverForge/solverforge`), activement développé, qui fournit DÉJÀ** :
+- des macros de domaine quasi miroir des décorateurs Timefold Python (`#[planning_entity]`,
+  `#[planning_variable(value_range_provider = "...", allows_unassigned = ...)]`, `#[problem_fact]`,
+  `#[planning_id]`, `#[planning_solution(constraints = "...", solver_toml = "...")]`,
+  `#[planning_score]`) — vérifié en lisant directement `doc/quick_start/{employee,shift,schedule}.rs`
+  du crate (téléchargé via `cargo add solverforge` dans un scratch, puis lu depuis le cache
+  `~/.cargo/registry/src/`, pas depuis un résumé web) ;
+- un DSL de contraintes quasi identique à `ConstraintFactory`/`Joiners`/`ConstraintCollectors` côté
+  Timefold (`ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(...).filter(...).join(...)
+  .group_by(...).penalize(...).named(...)`) ;
+- **le moteur de résolution lui-même** (`solverforge-solver` : construction heuristics, recherche
+  locale avec 7 critères d'acceptation, recherche exhaustive pour petits espaces, recherche
+  partitionnée/parallèle) — exactement la pièce manquante identifiée en tête de §2.2, qui n'est donc
+  **plus** à concevoir ;
+- un gestionnaire de job natif (`SolverManager::solve(problem) -> (job_id, events)`, `.pause()`,
+  `.resume()`, `.cancel()`, `.get_snapshot()`, `.analyze_snapshot()`) qui couvre nativement
+  l'annulation/la progression — remplace le trait `SolveObserver` inventé au §2.3 point 3, qui
+  n'a donc plus lieu d'être écrit.
+
+**Ce qui change concrètement pour ce plan** : `klepsydrix_solver_core` dépend directement du crate
+`solverforge` (la façade) ; le domaine (`domain.rs`) et les contraintes (`constraints.rs`) de chaque
+module (`course_placement/`, `classroom_assignment/`) s'écrivent avec SES macros/son DSL plutôt
+qu'avec des structs/traits maison — la méthode de portage du §2.2 (une contrainte à la fois, jamais
+de test Rust natif, paramétrisation des tests Python existants) reste valable à l'identique, seule la
+cible d'écriture change. Les 5 fonctions pures déjà portées (`weeks_overlap`, `periods_overlap`,
+`hierarchy_overlap`, `courses_overlap_in_time`, `rooms_overlap`) restent valables SANS changement :
+ce sont de simples fonctions Rust, appelées depuis l'intérieur des closures `.filter()`/`.join()` du
+DSL `solverforge`, exactement comme leurs équivalents Python sont appelés depuis l'intérieur des
+lambdas `ConstraintFactory` de Timefold.
+
+**Ce qui NE change pas (et pourquoi ce n'est pas la même question)** : `solverforge-py` (le binding
+Python officiel du même projet, installable via `pip install solverforge`) reste délibérément écarté
+de ce plan — il passe par un crate séparé (`solverforge-bridge`, "*dynamic host-language binding
+contracts*"), ce qui réintroduit exactement le même type de pont cross-langage qu'avec JPype
+aujourd'hui (le moteur Rust doit rappeler un callback Python pour évaluer chaque contrainte pendant
+la recherche), et surtout **interdit toute cible WebAssembly** : un modèle exprimé en décorateurs
+Python ne peut pas être compilé en WASM, faute d'interpréteur Python dans le navigateur. Écrire le
+domaine directement en Rust avec la façade `solverforge` (notre architecture à 3 crates,
+`klepsydrix_solver_core` partagé par `klepsydrix_solver_py` ET le futur `klepsydrix_solver_wasm`)
+reste donc le seul chemin qui préserve à la fois la performance (zéro pont pendant la recherche) et
+l'objectif WASM — raison pour laquelle ce plan ne reconsidère PAS `solverforge-py` malgré sa
+simplicité apparente.
+
+**Risque assumé, à peser explicitement** : `solverforge` est un projet jeune (premier commit
+en août 2025, version de travail 0.32.0, pré-1.0, ruptures de compatibilité déjà documentées entre
+versions mineures dans ses propres tests) et n'est pas un projet officiel de l'équipe Timefold — une
+continuation communautaire indépendante. Dépendre de lui pour un moteur de planification de
+production est un choix de risque réel face à l'alternative "tout écrire nous-mêmes" (bien plus de
+travail, bien plus de contrôle, mais un algorithme de résolution inventé de zéro, jamais éprouvé).
+Décision prise ici : on accepte ce risque plutôt que d'écrire notre propre métaheuristique — à
+documenter comme telle si ce choix est un jour remis en question.
+
 ---
 
 ## Décisions préalables à trancher avant de commencer (bloquantes)
@@ -532,6 +589,16 @@ du contrat `SolverEngine` lui-même. Nuance qui reste vraie : ça ne garantit pa
 nul au chargement du module Rust (allocation de structures internes, etc.), seulement que ce coût,
 s'il existe, est d'une nature complètement différente (une init de process, pas une traduction
 cross-langage proportionnelle à la taille du code) — et presque certainement négligeable en
+
+**Confirmation ultérieure (voir §0, "Correction majeure")** : au moment où ce paragraphe a été
+écrit, la citation de la discussion Gemini était traitée comme une affirmation non vérifiée sur un
+projet encore hypothétique — ce qui s'est avéré être une prudence excessive dans la forme (le
+qualificatif "Preuve, pas supposition" au-dessus était en réalité encore une supposition), mais pas
+dans le fond : `solverforge` est un vrai crate, et `#[planning_solution(constraints = "...",
+solver_toml = "...")]` en est la syntaxe RÉELLE, vérifiée en lisant directement
+`doc/quick_start/schedule.rs` du crate téléchargé. La conclusion de ce paragraphe (retirer
+`get_solver_factory` du contrat générique) reste donc valide, et plus solidement fondée
+qu'au moment où elle a été écrite.
 comparaison.
 
 `run_solve` encapsule exactement ce que fait aujourd'hui le corps de `_run_solve_phase`
@@ -881,49 +948,58 @@ est simplement branché dessous.
 
 ### 2.3 Ce qu'il faut abstraire DÈS MAINTENANT pour l'usage double (serveur PyO3 / futur Web Worker)
 
-Question posée explicitement — voici ma recommandation, construite à partir de ce que la discussion
-Gemini proposait et de ce que le code actuel impose comme contraintes réelles :
+**Mise à jour majeure (voir §0, "Correction majeure" — `solverforge` est un vrai crate, pas une
+page blanche)** : les points 2 et 3 ci-dessous supposaient qu'on écrivait nous-mêmes la boucle de
+résolution et son système de callbacks. Ce n'est plus le cas : `solverforge-solver` fournit déjà sa
+propre boucle et son propre `SolverManager` (job/pause/resume/cancel/événements). Ces deux points
+sont donc **superflus tels que rédigés à l'origine** — conservés ci-dessous barrés/annotés pour la
+trace, plutôt que supprimés silencieusement (cohérent avec la pratique de ce document).
 
 **À structurer dès maintenant (coût faible, évite un refactor douloureux plus tard)** :
 1. **Un workspace Cargo à 3 crates dès le premier commit Rust**, même si `klepsydrix_solver_wasm`
    reste un squelette vide pendant longtemps :
-   - `klepsydrix_solver_core` (lib Rust pure) : les structures de domaine, les contraintes
-     `solverforge`, la sérialisation (`serde`). **Zéro dépendance** à PyO3 ou wasm-bindgen.
+   - `klepsydrix_solver_core` (lib Rust) : dépend directement du crate **réel** `solverforge`
+     (façade) ; les structures de domaine (`domain.rs`) et les contraintes (`constraints.rs`) de
+     chaque module (`course_placement/`, `classroom_assignment/`) s'écrivent avec SES macros
+     (`#[planning_entity]`, `#[planning_variable]`, `#[problem_fact]`, `#[planning_solution(...)]`)
+     et SON DSL (`ConstraintFactory`) — plus des structs/traits maison. **Zéro dépendance** à PyO3
+     ou wasm-bindgen directement dans ce crate (le crate `solverforge` lui-même n'en a pas non plus
+     — c'est précisément ce qui permet ce partage core/py/wasm).
    - `klepsydrix_solver_py` (cdylib, PyO3/Maturin) : adaptateur serveur, le seul utilisé pour
-     l'instant.
+     l'instant — construit le modèle `solverforge` depuis les DTOs Python (`course_placement_common.
+     gather_course_placement_data`), pilote un `SolverManager::<Schedule>` statique par domaine, relaie
+     ses événements/son `job_id` vers les callbacks `on_progress`/`on_started` du contrat Python
+     `SolverEngine` (engine_protocol.py) — voir point 3 corrigé plus bas.
    - `klepsydrix_solver_wasm` (cdylib, wasm-bindgen) : squelette vide (`lib.rs` avec juste un point
      d'entrée qui ne fait rien), pour que la structure du workspace n'ait jamais à bouger plus tard.
+     **Risque non vérifié, à lever avant d'y mettre du contenu réel** : `solverforge-solver` dépend
+     de `tokio` (`sync`) — la compatibilité réelle d'une cible `wasm32-unknown-unknown` n'a pas été
+     testée dans cette session, seulement lue dans la doc. À vérifier par un `cargo build --target
+     wasm32-unknown-unknown` dès que ce crate reçoit un premier contenu, pas supposé a priori.
    Coût de le faire dès maintenant : quasi nul (un `Cargo.toml` de workspace + 3 dossiers). Coût de
    NE PAS le faire : réorganiser un seul gros crate en 3 plus tard oblige à retoucher tous les
    chemins d'import Rust déjà écrits — un refactor pur sans valeur ajoutée, à éviter en le faisant
    bien dès le départ.
-2. **Dans `klepsydrix_solver_core`, bannir toute dépendance directe à l'OS/au runtime natif** dans
-   la boucle de résolution elle-même :
-   - Pas de `std::time::Instant` en dur dans le cœur — passer un petit trait/fermeture
-     `now_ms: impl Fn() -> u64` (ou un trait `Clock`) injecté par l'appelant. Le PyO3 adapter lui
-     passe `std::time::Instant` (natif), le futur Wasm adapter lui passera `performance.now()` côté
-     JS. Le cœur ne sait pas d'où vient le temps, il consomme juste un entier.
-   - Pas de thread natif (`std::thread`) dans la boucle de résolution — rester synchrone à
-     l'intérieur du cœur ; c'est à l'adaptateur (PyO3 avec `py.allow_threads`, ou futur Worker côté
-     navigateur) de décider comment l'exécuter en tâche de fond.
-3. **Callbacks de progression et d'annulation sous forme de traits simples, pas de closures
-   opaques liées à un hôte précis** :
-   ```rust
-   pub trait SolveObserver {
-       fn on_progress(&mut self, hard: i64, soft: i64, elapsed_ms: u64);
-       fn is_cancelled(&self) -> bool;
-   }
-   ```
-   Chaque adaptateur fournit sa propre implémentation : PyO3 relaie vers un callback Python ou vers
-   un `AtomicBool` partagé (cohérent avec `SolverState.stop_requested`, déjà un verrou/booléen côté
-   Python aujourd'hui) ; le futur Wasm adapter relaiera vers `postMessage`/un flag partagé côté
-   Worker (exactement le pattern décrit dans la discussion Gemini : `SOLVE_PROGRESS`/`SOLVE_STOP`).
-4. **DTOs d'entrée/sortie en `serde::Serialize`/`Deserialize`** dans le cœur, indépendamment du
-   format de transport choisi par chaque adaptateur. Recommandation : démarrer avec du **JSON** côté
-   PyO3 (le plus simple à déboguer, le surcoût de sérialisation est négligeable comparé au temps de
-   résolution lui-même pour ce volume de données — à mesurer si ça devient un jour un vrai goulot,
-   pas supposé a priori) ; le futur Wasm adapter pourra réutiliser EXACTEMENT les mêmes structures
-   `serde` pour produire le même JSON (ou un format binaire compact plus tard, sans toucher au cœur).
+2. ~~Dans `klepsydrix_solver_core`, bannir toute dépendance directe à l'OS/au runtime natif dans la
+   boucle de résolution elle-même (horloge injectée, pas de thread natif dans le cœur)~~ —
+   **superflu** : on ne possède plus cette boucle, elle vit dans `solverforge-solver`. Si elle est
+   effectivement compatible wasm32 (point 1 ci-dessus, à vérifier), cette discipline est déjà celle
+   de `solverforge` lui-même, pas la nôtre à maintenir.
+3. ~~Callbacks de progression et d'annulation sous forme d'un trait maison `SolveObserver`~~ —
+   **superflu, remplacé par `SolverManager`** : `SolverManager::<Schedule>::solve(problem) ->
+   (job_id, events)` fournit déjà le flux d'événements (progression) et `.cancel(job_id)`
+   (annulation), nativement, sans qu'on ait à inventer un trait équivalent. Côté
+   `klepsydrix_solver_py`, le `job_id` EST le handle que `run_solve` remonte via `on_started` (voir
+   engine_protocol.py, §1.E) — `SolverState.stop_solving` continue d'appeler `.terminate_early()` au
+   niveau Python, mais ce que `klepsydrix_solver_py` fait de cet appel côté Rust devient
+   `MANAGER.cancel(job_id)` plutôt qu'un flag `AtomicBool` maison.
+4. **DTOs d'entrée/sortie** : à reconsidérer une fois la frontière PyO3 réellement dessinée (point
+   encore ouvert, pas tranché dans cette session) — maintenant que `klepsydrix_solver_core` utilise
+   directement les types `solverforge` (qui implémentent déjà `serde::Serialize`/`Deserialize` pour
+   leurs propres besoins de snapshot/télémétrie), un passage JSON pourrait être inutile : PyO3 peut
+   construire les structs `solverforge` champ à champ depuis les DTOs Python
+   (`CoursePlacementProblemData`) sans sérialiser en texte. À valider en écrivant la vraie frontière
+   `build_problem`, pas en spéculant ici.
 
 **À NE PAS construire maintenant (abstraction prématurée)** :
 - Le protocole `postMessage`/Web Worker réel (`SOLVE_START`/`SOLVE_PROGRESS`/...) — tant qu'aucun
