@@ -2373,6 +2373,32 @@ def test_teacher_conflict_matches_rust_port(db_session: Session):
     ])
     assert (rust_hard, rust_soft) == (python_hard, 0)
 
+    # Cas négatif : jours différents, même professeur — aucun conflit. La résolution de
+    # timeslot_idx via jointure (equal_on contre Schedule::timeslots()) doit laisser passer les
+    # deux cours sans les faire matcher entre eux une fois le filtre day_of_week appliqué.
+    ts2 = Timeslot.create(db_session, {"day_of_week": 2, "minutes_from_midnight": 480})
+    heatmap_no_conflict = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons_no_conflict = {r["name"]: r for r in heatmap_no_conflict[str(ts2.id)]["reasons"]}
+    assert "Teacher conflict" not in reasons_no_conflict
+
+    rust_hard_no_conflict, rust_soft_no_conflict = score_teacher_conflict([
+        (other_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
+        (target_course.id, None, 60, 0, "W", [teacher.id], ts2.day_of_week, ts2.minutes_from_midnight),
+    ])
+    assert (rust_hard_no_conflict, rust_soft_no_conflict) == (0, 0)
+
+    # Cas "cours non placé" (timeslot_idx = None, day_of_week/minutes_from_midnight non renseignés
+    # côté appel Rust) : un cours sans créneau ne doit matcher aucun Timeslot à la jointure, donc
+    # ne jamais déclencher ce conflit, même avec le même professeur qu'un cours placé — le même
+    # principe que _courses_overlap_in_time côté Python (False dès qu'un timeslot est None), mais
+    # désormais appliqué en amont, au niveau de la jointure equal_on elle-même plutôt que du
+    # filtre, ce que ce test exerce explicitement (voir domain.rs/constraints.rs).
+    rust_hard_unplaced, rust_soft_unplaced = score_teacher_conflict([
+        (other_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
+        (target_course.id, None, 60, 0, "W", [teacher.id], None, None),
+    ])
+    assert (rust_hard_unplaced, rust_soft_unplaced) == (0, 0)
+
 
 # =====================================================================================
 # Contraintes de salle du domaine COURSE_PLACEMENT (constraints.py, plan salles §2.2) — jusqu'ici
