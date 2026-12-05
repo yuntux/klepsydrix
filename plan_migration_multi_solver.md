@@ -869,10 +869,18 @@ le `README.md` du workspace) ✅. Les 5 fonctions pures listées au point 2 ci-d
 contrainte réelle portée** : `teacher_conflict` (self-join + 5 filtres via `ConstraintFactory`,
 voir `domain.rs`/`constraints.rs` de `course_placement/`), vérifiée par
 `test_teacher_conflict_matches_rust_port` (score Rust comparé à `calculate_course_heatmap` côté
-Python) ✅ — suite complète verte, 990 tests. `Course`/`Schedule` restent délibérément simplifiés
-(`day_of_week`/`minutes_from_midnight` en champs plats sur `Course`, pas encore un `Timeslot`
-séparé référencé par index comme la vraie `PlanningCourse` Python) ; lever cette simplification est
-le premier travail du prochain incrément, avec les ~34 contraintes réelles restantes, tout
+Python) ✅ — suite complète verte, 990 tests. **Simplification `day_of_week`/`minutes_from_midnight`
+levée** : `Timeslot` est maintenant un vrai `#[problem_fact]` séparé (référencé par
+`Course::timeslot_idx`, planning variable dont la plage de valeurs est `Schedule::timeslots`),
+comme la vraie `PlanningCourse.timeslot: PlanningTimeslot` côté Python — `teacher_conflict` résout
+l'index de chaque côté via deux jointures `equal_on` contre `Schedule::timeslots()` (motif "Keyed
+cross join of an entity source with a fact source" de `tests/planning_id_constraint_analysis/
+roster.rs` du crate `solverforge` ; au-delà du tout premier `.join()` d'une chaîne, seule la
+famille `equal_on`/`filtering_on`, à fonction de clé sur la "row" `Pair`/`Leaf` accumulée, est
+supportée — une closure de prédicat brute à arité aplatie ne l'est plus). Suite complète toujours
+verte après cette correction (990 tests). Reste le premier travail du prochain incrément : porter
+les ~34 contraintes réelles restantes (chacune pourra désormais réutiliser `Timeslot` tel quel, et
+étoffer ses champs — `absolute_end_of_day`/`noon_boundary_minutes`/... — au fil des besoins), tout
 `classroom_assignment/` (pas démarré, dépend de COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs
 `solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_teacher_conflict` n'est
 qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification de

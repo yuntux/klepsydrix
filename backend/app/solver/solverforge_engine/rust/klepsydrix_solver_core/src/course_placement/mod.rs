@@ -14,5 +14,5 @@ solverforge::planning_model! {
         courses_overlap_in_time, hierarchy_overlap, periods_overlap, teacher_conflict,
         weeks_overlap,
     };
-    pub use domain::{Course, Schedule};
+    pub use domain::{Course, Schedule, Timeslot};
 }

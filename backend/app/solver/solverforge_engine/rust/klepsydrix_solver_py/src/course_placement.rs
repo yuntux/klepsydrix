@@ -5,7 +5,7 @@
 
 use pyo3::prelude::*;
 
-use klepsydrix_solver_core::course_placement::{Course, Schedule};
+use klepsydrix_solver_core::course_placement::{Course, Schedule, Timeslot};
 use solverforge::analyze;
 
 /// Score un `Schedule` minimal (une seule contrainte réelle portée pour l'instant, voir
@@ -14,13 +14,28 @@ use solverforge::analyze;
 /// `course_placement_common.gather_course_placement_data` câblé sur ce crate, §2.1.b). Appelée
 /// pour l'instant directement par un test paramétré de `test_solver.py`, à la même manière que
 /// les 5 fonctions pures ci-dessous (§2.2 point 2/3).
+///
+/// `day_of_week`/`minutes_from_midnight` restent le format d'entrée côté Python (un `Timeslot`
+/// scalaire par cours, par simplicité d'appel depuis le test) : chaque cours ayant les deux
+/// renseignés obtient ici son propre `Timeslot` (un seul cours par créneau — suffisant pour cette
+/// fonction de vérification ad hoc) ; un cours sans créneau (`None`) reste `timeslot_idx: None`,
+/// donc non placé, comme côté Python.
 #[pyfunction]
 fn score_teacher_conflict(
     courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Option<i64>, Option<i64>)>,
 ) -> (i64, i64) {
+    let mut timeslots = Vec::new();
     let courses = courses
         .into_iter()
         .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, day_of_week, minutes_from_midnight)| {
+            let timeslot_idx = match (day_of_week, minutes_from_midnight) {
+                (Some(day_of_week), Some(minutes_from_midnight)) => {
+                    let index = timeslots.len();
+                    timeslots.push(Timeslot { index, day_of_week, minutes_from_midnight });
+                    Some(index)
+                }
+                _ => None,
+            };
             Course {
                 id,
                 parent_id,
@@ -28,13 +43,11 @@ fn score_teacher_conflict(
                 period_mask,
                 week_type,
                 teacher_ids,
-                day_of_week,
-                minutes_from_midnight,
-                timeslot_idx: None,
+                timeslot_idx,
             }
         })
         .collect();
-    let schedule = Schedule { courses, score: None };
+    let schedule = Schedule { timeslots, courses, score: None };
     let analysis = analyze(&schedule);
     (analysis.score.hard(), analysis.score.soft())
 }

@@ -6,20 +6,35 @@
 //! **Portage délibérément incomplet pour l'instant** : seuls les champs nécessaires à la première
 //! contrainte réelle portée (`teacher_conflict`, voir constraints.rs) existent.
 //!
-//! **Simplification délibérée, à lever dans un prochain incrément** : `day_of_week`/
-//! `minutes_from_midnight` sont des champs PLATS sur `Course` (comme déjà résolus), pas encore
-//! dérivés d'un `PlanningTimeslot` séparé référencé par index — contrairement à la vraie
-//! `PlanningCourse` Python, dont le `timeslot` est une entité séparée (voir
-//! `timefold_engine/constraints.py`). Résoudre `timeslot_idx` vers un `Timeslot` séparé (plan
-//! salles réel) demande un deuxième join (`Schedule::timeslots()` via un joiner indexé — voir
-//! `doc/quick_start`/`night_shift.rs` du crate `solverforge` pour le motif "résoudre un index puis
-//! self-joindre") : du vrai travail, pas fait ici pour garder ce premier incrément borné à la
-//! validation du DSL de contraintes lui-même. `timeslot_idx` existe déjà (pour que `Course` soit
-//! une entité de planification valide) mais n'est pas encore exploité par `teacher_conflict`.
+//! `Timeslot` est un `#[problem_fact]` séparé, référencé par `Course::timeslot_idx` (planning
+//! variable dont la plage de valeurs est `Schedule::timeslots`, voir `#[planning_variable]`
+//! ci-dessous) — comme la vraie `PlanningCourse.timeslot: PlanningTimeslot` côté Python
+//! (`timefold_engine/constraints.py`), contrairement à une version antérieure de ce fichier qui
+//! gardait `day_of_week`/`minutes_from_midnight` en champs plats directement sur `Course` (une
+//! simplification délibérée, levée dans cet incrément). `Timeslot.index` doit rester égal à la
+//! position de l'élément dans `Schedule::timeslots` : c'est ce que `value_range_provider` expose
+//! comme plage de valeurs pour `timeslot_idx`, et c'est la clé utilisée par les contraintes pour
+//! résoudre l'index en faits réels (`joiner::equal_bi`/`equal_on`, voir constraints.rs et
+//! `tests/planning_id_constraint_analysis/roster.rs` du crate `solverforge`, motif "Keyed cross
+//! join of an entity source with a fact source").
+//!
+//! Seuls `day_of_week`/`minutes_from_midnight` sont portés sur `Timeslot` pour l'instant (champs
+//! nécessaires à `teacher_conflict`) — la vraie `PlanningTimeslot` Python a aussi
+//! `absolute_end_of_day`/`noon_boundary_minutes`/`morning_break_minutes`/`afternoon_break_minutes`,
+//! à ajouter au fil des prochaines contraintes qui en ont besoin (même discipline qu'ailleurs dans
+//! ce portage : pas de champ ajouté avant sa première contrainte consommatrice).
 
 use solverforge::prelude::*;
 
 use crate::course_placement::constraints::define_constraints;
+
+#[problem_fact]
+pub struct Timeslot {
+    #[planning_id]
+    pub index: usize,
+    pub day_of_week: i64,
+    pub minutes_from_midnight: i64,
+}
 
 #[planning_entity]
 pub struct Course {
@@ -30,20 +45,16 @@ pub struct Course {
     pub period_mask: i64,
     pub week_type: String,
     pub teacher_ids: Vec<usize>,
-    pub day_of_week: Option<i64>,
-    pub minutes_from_midnight: Option<i64>,
 
-    // Pas encore exploitée par teacher_conflict (voir docstring de module) — présente uniquement
-    // pour que Course soit une entité de planification valide (au moins une variable de décision).
-    // `course_count` : nombre de cours du problème, utilisé comme borne de la plage de valeurs —
-    // une valeur triviale (toujours 0) suffit pour ce premier incrément, aucun cours n'étant encore
-    // réellement déplacé par une résolution.
-    #[planning_variable(countable_range = "0..1", allows_unassigned = true)]
+    #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]
     pub timeslot_idx: Option<usize>,
 }
 
 #[planning_solution(constraints = "define_constraints", solver_toml = "solver.toml")]
 pub struct Schedule {
+    #[problem_fact_collection]
+    pub timeslots: Vec<Timeslot>,
+
     #[planning_entity_collection]
     pub courses: Vec<Course>,
 

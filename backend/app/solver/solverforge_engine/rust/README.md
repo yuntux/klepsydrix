@@ -47,15 +47,15 @@ PYO3_PYTHON=../../../../.venv/bin/python cargo check --workspace
   jamais par un nouveau test Rust.
 - ✅ `course_placement::teacher_conflict` — première contrainte RÉELLE portée, écrite avec le DSL
   `ConstraintFactory` du vrai crate `solverforge` (self-join + 5 filtres, miroir de
-  `constraints.py::teacher_conflict`). `Course`/`Schedule` (domain.rs) restent délibérément
-  simplifiés pour l'instant (`day_of_week`/`minutes_from_midnight` en champs plats, pas encore
-  résolus via un `Timeslot` séparé référencé par index — voir le docstring de `domain.rs`).
-  Vérifiée par `klepsydrix_solver_py.score_teacher_conflict` comparé à
-  `calculate_course_heatmap` côté Python (`test_teacher_conflict_matches_rust_port`).
+  `constraints.py::teacher_conflict`). `Timeslot` est un vrai `#[problem_fact]` séparé référencé
+  par `Course::timeslot_idx` (comme la vraie `PlanningCourse.timeslot` côté Python) — résolu de
+  chaque côté par une jointure `equal_on` contre `Schedule::timeslots()` (voir le docstring de
+  `domain.rs`/`constraints.rs`). Vérifiée par `klepsydrix_solver_py.score_teacher_conflict`
+  comparé à `calculate_course_heatmap` côté Python (`test_teacher_conflict_matches_rust_port`).
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` (~34 contraintes Timefold
-  restantes de `timefold_engine/constraints.py`) — pas encore portées. Résoudre `timeslot_idx` vers
-  un vrai `Timeslot` séparé (deuxième join, voir le docstring de `domain.rs`) devient nécessaire dès
-  la prochaine contrainte qui en a besoin.
+  restantes de `timefold_engine/constraints.py`) — pas encore portées. `Timeslot` n'a pour l'instant
+  que `day_of_week`/`minutes_from_midnight` (les seuls champs utilisés par `teacher_conflict`) — à
+  étoffer (`absolute_end_of_day`, `noon_boundary_minutes`, ...) au fil des prochaines contraintes.
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code

@@ -65,18 +65,30 @@ fn check_teacher_overlap(c1_teacher_ids: &[usize], c2_teacher_ids: &[usize]) -> 
 }
 
 use solverforge::prelude::*;
+use solverforge::stream::joiner::equal_on;
+use solverforge::stream::relational::{operator::Pair, Leaf};
 
-use crate::course_placement::domain::{Course, Schedule};
+use crate::course_placement::domain::{Course, Schedule, Timeslot};
 
-/// Miroir de `constraints.py::teacher_conflict` — jointure de paire unique (`left.id < right.id`,
-/// voir `doc/quick_start/schedule.rs::two_shifts_a_day` du crate `solverforge` pour le même
-/// motif), puis les mêmes 6 filtres que la version Python, dans le même ordre : jour (le
-/// `Joiners.equal` côté Python — ici une simple égalité, pas encore l'optimisation d'un joiner
-/// indexé), semaine, période, hiérarchie, chevauchement horaire réel, puis partage de professeur.
-/// Volontairement une seule closure de jointure (pas de joiner indexé comme côté Python, qui est
-/// une optimisation de performance) : cette première contrainte réelle valide la CORRECTION du
-/// portage, pas encore sa performance — à revoir une fois plusieurs contraintes portées (voir
-/// §2.2 point 3, test différentiel bout-en-bout).
+/// Miroir de `constraints.py::teacher_conflict` : auto-jointure de paire unique sur `Course`
+/// (`left.id < right.id`, voir `doc/quick_start/schedule.rs::two_shifts_a_day` du crate
+/// `solverforge`), PUIS résolution de `timeslot_idx` en `Timeslot` réel pour chaque côté (deux
+/// jointures `equal_on` contre `Schedule::timeslots()`, motif "Keyed cross join of an entity
+/// source with a fact source" de `tests/planning_id_constraint_analysis/roster.rs` du crate
+/// `solverforge` — la jointure clé doit se faire ici via `equal_on`/une fonction de clé sur toute
+/// la "row" accumulée, car au-delà du tout premier `.join()` une closure de prédicat brute à
+/// arité aplatie n'est plus supportée : seule la famille `equal`/`filtering` "_on", qui prend la
+/// row entière à gauche et l'entité neuve à droite, l'est). Un cours non placé (`timeslot_idx ==
+/// None`) ne matche aucun `Timeslot` à ces étapes et sort donc naturellement du flux — pas besoin
+/// de filtre explicite, comme côté Python où `_courses_overlap_in_time` renvoie `False` dès qu'un
+/// des deux `timeslot` est `None`.
+///
+/// Mêmes 6 filtres que la version Python ensuite, dans le même ordre : jour, semaine, période,
+/// hiérarchie, chevauchement horaire réel, puis partage de professeur. Toujours une jointure par
+/// closure brute pour l'auto-jointure initiale (pas encore de joiner indexé comme le `Joiners.
+/// equal` Python sur le jour) : cette première contrainte réelle valide la CORRECTION du portage,
+/// pas encore sa performance — à revoir une fois plusieurs contraintes portées (voir §2.2 point 3,
+/// test différentiel bout-en-bout).
 pub fn teacher_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
     ConstraintFactory::<Schedule, HardSoftScore>::new()
         .for_each(Schedule::courses())
@@ -84,8 +96,24 @@ pub fn teacher_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore>
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
             |left: &Course, right: &Course| left.id < right.id,
         ))
-        .filter(|left: &Course, right: &Course| {
-            left.day_of_week == right.day_of_week
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
+            left_ts.day_of_week == right_ts.day_of_week
                 && weeks_overlap(&left.week_type, &right.week_type)
                 && periods_overlap(left.period_mask, right.period_mask)
                 && hierarchy_overlap(
@@ -93,8 +121,8 @@ pub fn teacher_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore>
                     right.id as i64, right.parent_id.map(|p| p as i64),
                 )
                 && courses_overlap_in_time(
-                    left.minutes_from_midnight, left.duration_minutes,
-                    right.minutes_from_midnight, right.duration_minutes,
+                    Some(left_ts.minutes_from_midnight), left.duration_minutes,
+                    Some(right_ts.minutes_from_midnight), right.duration_minutes,
                 )
                 && check_teacher_overlap(&left.teacher_ids, &right.teacher_ids)
         })
