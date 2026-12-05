@@ -1,0 +1,1594 @@
+<template>
+  <div class="pref-grid-container glass-morphism">
+    <GridContainer
+      v-model:brush="activeBrush"
+      preferenceMode="edit"
+      :timeslots="timeslots"
+      :schools="schools"
+      :teachers="teachers"
+      :divisions="divisions"
+      :classrooms="classrooms"
+      :periodTypes="allPeriodTypes"
+      :periods="allPeriods"
+      v-model:viewMode="resourceType"
+      v-model:selectedIds="resourceIds"
+      :schoolId="schoolId"
+      v-model:weekType="selectedWeekType"
+      v-model:periodTypeId="selectedPeriodTypeId"
+      v-model:periodIds="selectedPeriodIds"
+      :hideResourceSelectors="hideSelectors"
+      :hideSchoolSelector="true"
+      :showAutoTargetToggle="false"
+      :hideWeekSelector="hideWeekSelectorProp"
+      :hidePeriodSelector="hidePeriodSelectorProp"
+      @cell-mousedown="onCellMouseDown"
+      @cell-mouseenter="onCellMouseEnter"
+      @cell-mouseleave="onCellMouseLeave"
+      @cell-mousemove="onCellMouseMove"
+    >
+      <template #actions>
+        <BrushPalette
+          v-if="resourceIds.length > 0"
+          v-model="activeBrush"
+        />
+        <div class="help-section">
+          <button class="btn-help" @click="showLegendModal = true" title="Légende de la grille">
+            ❓
+          </button>
+        </div>
+      </template>
+
+      <template #grid-content v-if="resourceIds.length === 0">
+        <div class="pref-placeholder">
+          <div class="placeholder-icon">👈</div>
+          <div class="placeholder-title">Sélectionnez un élément</div>
+          <div class="placeholder-subtitle">
+            Veuillez choisir un ou plusieurs éléments dans la liste de gauche pour configurer leurs vœux et contraintes horaires.
+          </div>
+        </div>
+      </template>
+
+      <template #cell-background="{ day, time }">
+        <div
+          v-if="resourceIds.length > 0"
+          class="sub-cell-inner"
+          :class="getCellClass(day, time)"
+          style="width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center;"
+        >
+          <div class="cell-label">
+            {{ getCellLabel(day, time) }}
+          </div>
+        </div>
+      </template>
+    </GridContainer>
+
+    <!-- Modal de Légende -->
+    <Teleport to="body">
+      <div v-if="showLegendModal" class="legend-modal-overlay" @click.self="showLegendModal = false">
+        <div class="legend-modal-card glass-morphism">
+          <div class="legend-modal-header">
+            <div class="legend-modal-title">
+              <span class="legend-modal-title-icon">❓</span> Légende de la grille
+            </div>
+            <button class="btn-close-legend" @click="showLegendModal = false">&times;</button>
+          </div>
+          
+          <div class="legend-modal-body">
+            <div class="legend-tip">
+              <strong>Astuce de saisie :</strong><br>
+              En restant cliqué, vous pouvez colorer plusieurs cases d'affilée en déplaçant votre souris.
+              <br><br>
+              <strong>Cohérence &amp; Combinatoire :</strong>
+              <ul style="margin: 6px 0 0 16px; padding: 0; list-style-type: disc;">
+                <li><strong>Scission (Semaines A/B) :</strong> Si vous passez en semaine A et coloriez un créneau, l'ancienne préférence globale (Toutes semaines) est automatiquement scindée en deux enregistrements distincts (A et B) pour préserver la semaine B.</li>
+                <li><strong>Scission (Périodes) :</strong> Si vous appliquez une contrainte sur une période spécifique, le vœu annuel est scindé pour maintenir l'ancienne préférence sur les autres périodes.</li>
+                <li><strong>Visualisation :</strong> Lorsqu'au moins une des ressources ou des périodes diffère, la case apparaît hachurée. Un compteur numérique indique le nombre de ressources impactées (ex: <code>2/3</code>). Survolez la case pour voir le détail par enseignant/période !</li>
+              </ul>
+            </div>
+            
+            <div class="legend-items-list">
+              <div class="legend-item">
+                <div class="legend-color-box pref-level-unsuited-hashed"></div>
+                <div class="legend-text">
+                  Indisponibilités sur au moins une période et/ou pour au moins une des ressources sélectionnées
+                </div>
+              </div>
+
+              <div class="legend-item">
+                <div class="legend-color-box pref-level-undesirable-hashed"></div>
+                <div class="legend-text">
+                  Indisponibilités optionnelles sur au moins une période et/ou pour au moins une des ressources sélectionnées
+                </div>
+              </div>
+
+              <div class="legend-item">
+                <div class="legend-color-box pref-level-preferred-hashed"></div>
+                <div class="legend-text">
+                  Vœux sur au moins une période et/ou pour au moins une des ressources sélectionnées
+                </div>
+              </div>
+
+              <div class="legend-item">
+                <div class="legend-color-box pref-level-neutral-hashed"></div>
+                <div class="legend-text">
+                  Préférences neutres mais divergentes selon les ressources ou périodes
+                </div>
+              </div>
+
+              <div class="legend-item">
+                <div class="legend-color-box pref-level-mixed-hashed"></div>
+                <div class="legend-text">
+                  Conflit direct (ex: une ressource souhaite ce créneau alors qu'une autre y est indisponible)
+                </div>
+              </div>
+
+              <div class="legend-item">
+                <div class="legend-color-box pref-level-off-hashed"></div>
+                <div class="legend-text">
+                  Demi-journée non ouvrée
+                </div>
+              </div>
+
+              <div class="legend-item">
+                <div class="legend-color-box" style="display: flex; align-items: center; justify-content: center; font-weight: bold; background: var(--bg-secondary); border: 1px solid var(--border-color); color: var(--text-primary);">2/3</div>
+                <div class="legend-text">
+                  Indique le nombre de ressources impactées (ex: 2 enseignants sur 3) lorsqu'une sélection multiple est active.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Tooltip Flottant -->
+    <Teleport to="body">
+      <div 
+        v-if="tooltipData && tooltipData.visible" 
+        class="pref-tooltip glass-morphism"
+        :style="{ left: tooltipData.x + 'px', top: tooltipData.y + 'px' }"
+      >
+        <div class="tooltip-title">
+          Détails des vœux
+        </div>
+        <div v-for="res in tooltipData.content" :key="res.resourceName" class="tooltip-resource">
+          <div class="tooltip-resource-name">{{ res.resourceName }}</div>
+          <div v-for="(det, idx) in res.details" :key="idx" class="tooltip-detail-item">
+            <span class="tooltip-badge" :class="det.levelClass">{{ det.level }}</span>
+            <span class="tooltip-text">{{ det.week }} - {{ det.periods }}</span>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { Teacher, NonTeachingStaff, Classroom, Division, Timeslot } from '../types';
+import GridContainer from './GridContainer.vue';
+import BrushPalette from './BrushPalette.vue';
+import { useTimeslotGrid, findTimeslotAt } from '../composables/useTimeslotGrid';
+import { useGenericCache } from '../composables/useGenericCache';
+import { fetchAllGenericItems } from '../services/api';
+
+const props = withDefaults(defineProps<{
+  teachers: Teacher[];
+  nonTeachingStaffs?: NonTeachingStaff[];
+  classrooms: Classroom[];
+  divisions: Division[];
+  courses?: any[];
+  timeslots: Timeslot[];
+  resourceTypeProp?: 'Teacher' | 'NonTeachingStaff' | 'Classroom' | 'Division' | 'Course';
+  resourceIdProp?: number | null;
+  resourceIdsProp?: number[];
+  hideSelectors?: boolean;
+  schools?: any[];
+  hideWeekSelectorProp?: boolean;
+  hidePeriodSelectorProp?: boolean;
+}>(), {
+  teachers: () => [],
+  nonTeachingStaffs: () => [],
+  classrooms: () => [],
+  divisions: () => [],
+  timeslots: () => [],
+  resourceTypeProp: 'Teacher',
+  resourceIdsProp: () => [],
+  hideSelectors: false,
+  schools: () => [],
+  hideWeekSelectorProp: false,
+  hidePeriodSelectorProp: false
+});
+
+const resourceType = ref<'Teacher' | 'NonTeachingStaff' | 'Classroom' | 'Division' | 'Course'>('Teacher');
+
+const resourceIds = ref<number[]>([]);
+const activeBrush = ref<'Preferred' | 'Undesirable' | 'Unsuited' | 'Neutral'>('Unsuited');
+const showLegendModal = ref(false);
+
+const rawPreferences = ref<Record<number, any[]>>({});
+const preferencesMap = ref<Record<string, string>>({});
+
+const selectedWeekType = ref<'W' | 'A' | 'B'>('W');
+const selectedPeriodTypeId = ref<number | null>(null);
+const selectedPeriodIds = ref<number[]>([]);
+
+const { currentStandardDuration, subCellCount, getCellKey, days, hours, isTimeslotActive } = useTimeslotGrid(computed(() => props.timeslots));
+
+const resourceListMap = computed(() => ({
+  Teacher: props.teachers || [],
+  NonTeachingStaff: props.nonTeachingStaffs || [],
+  Classroom: props.classrooms || [],
+  Division: props.divisions || [],
+  Course: props.courses || []
+}));
+
+const resourceOptions = computed(() => {
+  return resourceListMap.value[resourceType.value as keyof typeof resourceListMap.value] || [];
+});
+
+const activeResource = computed(() => {
+  if (resourceIds.value.length === 0) return null;
+  const id = resourceIds.value[0];
+  const options = resourceListMap.value[resourceType.value as keyof typeof resourceListMap.value] || [];
+  return options.find((r: any) => r.id === id) || null;
+});
+
+const schoolId = computed(() => activeResource.value?.school_id || null);
+
+// period_types (non filtré) et periods (filtré par école) via le cache partagé (voir
+// useGenericCache, architecture.md §15.T) : period_types dupliquait auparavant exactement
+// periodTypesList (App.vue), et periods son propre fetch local — désormais une seule entrée de
+// cache par clé, partagée avec App.vue/PeriodTransitionManager pour la même école.
+const { items: allPeriodTypes } = useGenericCache('period_types');
+const periodsFilter = computed(() => (schoolId.value ? { school_id: schoolId.value } : null));
+const { items: allPeriods } = useGenericCache('periods', periodsFilter, computed(() => !!schoolId.value));
+
+const filteredPeriodTypes = computed(() => {
+  const activePtIds = Array.from(new Set(allPeriods.value.map(p => p.period_type_id)));
+  return allPeriodTypes.value.filter(pt => activePtIds.includes(pt.id));
+});
+
+const periodsOfType = computed(() => {
+  if (!selectedPeriodTypeId.value) return [];
+  return allPeriods.value.filter(p => p.period_type_id === selectedPeriodTypeId.value);
+});
+
+// La sélection de périodes en cours n'a plus de sens dès qu'on change d'école (allPeriods se
+// recharge de son côté, réactivement, via useGenericCache ci-dessus).
+watch(schoolId, () => {
+  selectedPeriodTypeId.value = null;
+  selectedPeriodIds.value = [];
+}, { immediate: true });
+
+function onPeriodTypeChange() {
+  if (selectedPeriodTypeId.value) {
+    selectedPeriodIds.value = periodsOfType.value.map(p => p.id);
+  } else {
+    selectedPeriodIds.value = [];
+  }
+  loadPreferences();
+}
+
+function onPeriodCheckboxChange(pId: number) {
+  if (selectedPeriodIds.value.length === 0) {
+    selectedPeriodIds.value = [pId];
+  }
+  loadPreferences();
+}
+
+// Recharger les préférences quand les filtres changent via GridFilterBar (v-model)
+watch(selectedWeekType, () => {
+  if (resourceIds.value.length > 0) {
+    loadPreferences();
+  }
+});
+
+watch(selectedPeriodTypeId, (newVal) => {
+  if (newVal) {
+    selectedPeriodIds.value = periodsOfType.value.map(p => p.id);
+  } else {
+    selectedPeriodIds.value = [];
+  }
+  if (resourceIds.value.length > 0) {
+    loadPreferences();
+  }
+});
+
+watch(selectedPeriodIds, () => {
+  if (resourceIds.value.length > 0) {
+    loadPreferences();
+  }
+}, { deep: true });
+
+const currentResourceName = computed(() => {
+  if (resourceIds.value.length > 1) {
+    return `${resourceIds.value.length} ressources sélectionnées`;
+  }
+  const id = resourceIds.value[0];
+  if (!id) return '';
+  const option = resourceOptions.value.find(o => o.id === id);
+  return option ? option.name : '';
+});
+
+// Synchronisation des props vers l'état interne
+watch(() => props.resourceTypeProp, (newVal) => {
+  if (newVal) {
+    resourceType.value = newVal;
+  }
+}, { immediate: true });
+
+watch(() => props.resourceIdsProp, (newVal) => {
+  resourceIds.value = newVal || [];
+  if (resourceIds.value.length > 0) {
+    loadPreferences();
+  } else {
+    if (props.resourceIdProp !== undefined && props.resourceIdProp !== null) {
+      resourceIds.value = [props.resourceIdProp];
+      loadPreferences();
+    } else {
+      resourceIds.value = [];
+      preferencesMap.value = {};
+      rawPreferences.value = {};
+    }
+  }
+}, { immediate: true, deep: true });
+
+watch(() => props.resourceIdProp, (newVal) => {
+  if (props.resourceIdsProp && props.resourceIdsProp.length > 0) return;
+  
+  if (newVal !== undefined && newVal !== null) {
+    resourceIds.value = [newVal];
+    loadPreferences();
+  } else {
+    resourceIds.value = [];
+    preferencesMap.value = {};
+    rawPreferences.value = {};
+  }
+}, { immediate: true });
+
+watch(resourceIds, () => {
+  if (resourceIds.value.length > 0) {
+    loadPreferences();
+  } else {
+    preferencesMap.value = {};
+    rawPreferences.value = {};
+  }
+}, { deep: true });
+
+function findMatchingPreferences(resourceId: number, day: number, hour: number): any[] {
+  const ts = findTimeslotAt(props.timeslots, day, hour);
+  if (!ts) return [];
+  
+  const prefs = rawPreferences.value[resourceId] || [];
+  
+  // 1. Filtrer par timeslot
+  let matches = prefs.filter(p => p.timeslot_id === ts.id);
+  
+  // 2. Filtrer par week_type
+  if (selectedWeekType.value === 'A') {
+    matches = matches.filter(p => p.week_type === 'A' || p.week_type === 'W');
+  } else if (selectedWeekType.value === 'B') {
+    matches = matches.filter(p => p.week_type === 'B' || p.week_type === 'W');
+  } else {
+    // selectedWeekType.value === 'W' (Toutes) : on accepte 'A', 'B' et 'W'
+  }
+  
+  // 3. Filtrer par périodes
+  if (selectedPeriodTypeId.value !== null) {
+    const filterPeriodIds = selectedPeriodIds.value;
+    if (filterPeriodIds.length === 0) {
+      // Si aucune période n'est cochée, on ne garde que les contraintes annuelles
+      matches = matches.filter(p => !p.period_ids || p.period_ids.length === 0);
+    } else {
+      // Si des périodes sont cochées, la contrainte s'applique si elle est annuelle
+      // OU si elle intersecte les périodes sélectionnées
+      matches = matches.filter(p => {
+        const pIds = p.period_ids || [];
+        return pIds.length === 0 || pIds.some((pid: number) => filterPeriodIds.includes(pid));
+      });
+    }
+  }
+  
+  return matches;
+}
+
+// Consolider les préférences de toutes les ressources sélectionnées
+function updateCombinedPreferences() {
+  const ids = resourceIds.value;
+  if (ids.length === 0) {
+    preferencesMap.value = {};
+    return;
+  }
+
+  const combined: Record<string, string> = {};
+  const subcellStep = currentStandardDuration.value / 60;
+  const targetHours: number[] = [];
+  hours.value.forEach(h => {
+    const count = Math.round(60 / currentStandardDuration.value);
+    for (let idx = 0; idx < count; idx++) {
+      targetHours.push(h + idx * subcellStep);
+    }
+  });
+  
+  days.value.forEach(d => {
+    targetHours.forEach(h => {
+      const key = `${d.value}-${h}`;
+      
+      const levels: string[] = [];
+      ids.forEach(id => {
+        const matches = findMatchingPreferences(id, d.value, h);
+        if (matches.length === 0) {
+          levels.push('Neutral');
+        } else {
+          matches.forEach(m => levels.push(m.preference_level));
+        }
+      });
+      
+      const activeLevels = levels.filter(lvl => lvl !== 'Neutral');
+      const uniqueLevels = Array.from(new Set(levels));
+      
+      if (uniqueLevels.length === 1) {
+        combined[key] = uniqueLevels[0];
+      } else {
+        const uniqueActive = Array.from(new Set(activeLevels));
+        if (uniqueActive.length === 0) {
+          combined[key] = 'Neutral';
+        } else if (uniqueActive.length === 1) {
+          const allMatches = ids.flatMap(id => findMatchingPreferences(id, d.value, h));
+          const hasNonHebdo = allMatches.some(m => m.week_type !== 'W');
+          const isPartial = allMatches.length < ids.length;
+          
+          if ((selectedWeekType.value === 'W' && hasNonHebdo) || isPartial) {
+            combined[key] = `${uniqueActive[0]}-hashed`;
+          } else {
+            combined[key] = uniqueActive[0];
+          }
+        } else {
+          combined[key] = 'Mixed-hashed';
+        }
+      }
+    });
+  });
+  
+  preferencesMap.value = combined;
+}
+
+// Charger les préférences depuis l'API en parallèle
+async function loadPreferences() {
+  const ids = resourceIds.value;
+  if (ids.length === 0) {
+    rawPreferences.value = {};
+    preferencesMap.value = {};
+    return;
+  }
+  
+  try {
+    // fetchAllGenericItems (et non un fetch() brut avec limit=1000 en dur, comme ici auparavant) :
+    // deux défauts distincts corrigés d'un coup.
+    // 1. Un `fetch()` brut ne passe PAS par apiFetch(), donc ne porte ni l'en-tête
+    //    X-Klepsydrix-Database (exigé par resolve_database, 428 sinon) ni le jeton d'écriture, et
+    //    n'a aucune des redirections d'authentification — un second chemin d'accès à l'API, dont
+    //    l'échec était en plus avalé par le .catch ci-dessous, donc invisible.
+    // 2. `limit=1000` en dur tronquait silencieusement au-delà du seuil. fetchAllGenericItems
+    //    pagine jusqu'à tout avoir (voir services/api.ts).
+    const results = await Promise.all(
+      ids.map(id =>
+        fetchAllGenericItems('resource_preferences', undefined, {
+          resource_type: resourceType.value,
+          resource_id: id,
+        })
+          .then(data => ({ id, items: data.items || [] }))
+          // Repli à vide conservé : une ressource dont les préférences ne se chargent pas ne doit
+          // pas faire échouer la grille entière, les autres restent affichées.
+          .catch(() => ({ id, items: [] }))
+      )
+    );
+    
+    const newRawPrefs: Record<number, any[]> = {};
+    results.forEach(({ id, items }) => {
+      newRawPrefs[id] = items;
+    });
+    
+    rawPreferences.value = newRawPrefs;
+    updateCombinedPreferences();
+  } catch (err) {
+    console.error("Erreur de chargement des préférences", err);
+  }
+}
+
+// Peindre la cellule avec le pinceau actif pour toutes les ressources sélectionnées
+async function paintCell(day: number, hour: number) {
+  const ids = resourceIds.value;
+  if (ids.length === 0) return;
+
+  const ts = findTimeslotAt(props.timeslots, day, hour);
+  if (!ts) return;
+
+  const key = `${day}-${hour}`;
+  const newLevel = activeBrush.value;
+
+  // Sauvegarder les valeurs precedentes en cas d'erreur (rollback)
+  const previousRawPrefs = JSON.parse(JSON.stringify(rawPreferences.value));
+
+  // Optimistic UI update
+  ids.forEach(id => {
+    if (!rawPreferences.value[id]) {
+      rawPreferences.value[id] = [];
+    }
+
+    const existings = rawPreferences.value[id].filter(
+      (p: any) => p.timeslot_id === ts.id
+    );
+
+    // Déterminer la période active / type de période
+    let periodTypeId = null;
+    if (selectedPeriodIds.value && selectedPeriodIds.value.length > 0) {
+      const pObj = allPeriods.value.find(p => p.id === selectedPeriodIds.value[0]);
+      if (pObj) {
+        periodTypeId = pObj.period_type_id;
+      }
+    } else {
+      for (const ext of existings) {
+        if (ext.period_ids && ext.period_ids.length > 0) {
+          const pObj = allPeriods.value.find(p => p.id === ext.period_ids[0]);
+          if (pObj) {
+            periodTypeId = pObj.period_type_id;
+            break;
+          }
+        }
+      }
+    }
+
+    const isAnnual = !selectedPeriodIds.value || selectedPeriodIds.value.length === 0;
+    const finalPrefs: any[] = [];
+
+    if (periodTypeId !== null) {
+      const typePeriods = allPeriods.value.filter(p => p.period_type_id === periodTypeId);
+      const grid: Record<string, string> = {};
+
+      for (const w of ["A", "B"]) {
+        for (const p of typePeriods) {
+          let matchedLevel = "Neutral";
+          let bestScore = -1;
+          for (const ext of existings) {
+            const extW = ext.week_type;
+            const coversW = (extW === 'W' || extW === w);
+            const coversP = (!ext.period_ids || ext.period_ids.length === 0 || ext.period_ids.includes(p.id));
+            if (coversW && coversP) {
+              let score = 0;
+              if (extW !== 'W') score += 2;
+              if (ext.period_ids && ext.period_ids.length > 0) score += 1;
+              if (score > bestScore) {
+                bestScore = score;
+                matchedLevel = ext.preference_level;
+              }
+            }
+          }
+          grid[`${w}-${p.id}`] = matchedLevel;
+        }
+      }
+
+      // Appliquer le nouveau niveau
+      const targetWeeks = selectedWeekType.value === 'W' ? ["A", "B"] : [selectedWeekType.value];
+      const targetPIds = isAnnual ? typePeriods.map(p => p.id) : selectedPeriodIds.value;
+
+      for (const w of targetWeeks) {
+        for (const pid of targetPIds) {
+          grid[`${w}-${pid}`] = newLevel;
+        }
+      }
+
+      // Reconstruire candidats
+      const candidates: any[] = [];
+      for (const w of ["A", "B"]) {
+        const levelsInW = new Set(typePeriods.map(p => grid[`${w}-${p.id}`]));
+        levelsInW.forEach(lvl => {
+          if (lvl === "Neutral") return;
+          const pids = typePeriods.filter(p => grid[`${w}-${p.id}`] === lvl).map(p => p.id);
+          if (pids.length === typePeriods.length) {
+            candidates.push({ w, lvl, pids: [] });
+          } else if (pids.length > 0) {
+            candidates.push({ w, lvl, pids });
+          }
+        });
+      }
+
+      // Fusionner A et B en W
+      const byKey: Record<string, string[]> = {};
+      candidates.forEach(c => {
+        const key = `${c.lvl}-${JSON.stringify(c.pids.slice().sort())}`;
+        if (!byKey[key]) byKey[key] = [];
+        byKey[key].push(c.w);
+      });
+
+      Object.entries(byKey).forEach(([key, weeks]) => {
+        const dashIdx = key.indexOf('-');
+        const lvl = key.substring(0, dashIdx);
+        const pids = JSON.parse(key.substring(dashIdx + 1));
+        if (weeks.length === 2) {
+          finalPrefs.push({ week_type: 'W', preference_level: lvl, period_ids: pids });
+        } else {
+          finalPrefs.push({ week_type: weeks[0], preference_level: lvl, period_ids: pids });
+        }
+      });
+
+    } else {
+      // Cas sans période
+      const grid: Record<string, string> = {};
+      for (const w of ["A", "B"]) {
+        let matchedLevel = "Neutral";
+        let bestScore = -1;
+        for (const ext of existings) {
+          const extW = ext.week_type;
+          const coversW = (extW === 'W' || extW === w);
+          if (coversW) {
+            const score = extW !== 'W' ? 1 : 0;
+            if (score > bestScore) {
+              bestScore = score;
+              matchedLevel = ext.preference_level;
+            }
+          }
+        }
+        grid[w] = matchedLevel;
+      }
+
+      // Appliquer cible
+      const targetWeeks = selectedWeekType.value === 'W' ? ["A", "B"] : [selectedWeekType.value];
+      for (const w of targetWeeks) {
+        grid[w] = newLevel;
+      }
+
+      // Reconstruire candidats
+      const candidates: any[] = [];
+      for (const w of ["A", "B"]) {
+        const lvl = grid[w];
+        if (lvl !== "Neutral") {
+          candidates.push({ w, lvl });
+        }
+      }
+
+      // Fusionner A et B en W
+      const byLvl: Record<string, string[]> = {};
+      candidates.forEach(c => {
+        if (!byLvl[c.lvl]) byLvl[c.lvl] = [];
+        byLvl[c.lvl].push(c.w);
+      });
+
+      Object.entries(byLvl).forEach(([lvl, weeks]) => {
+        if (weeks.length === 2) {
+          finalPrefs.push({ week_type: 'W', preference_level: lvl, period_ids: [] });
+        } else {
+          finalPrefs.push({ week_type: weeks[0], preference_level: lvl, period_ids: [] });
+        }
+      });
+    }
+
+    // Retirer les anciennes préférences pour ce créneau
+    rawPreferences.value[id] = rawPreferences.value[id].filter(
+      (p: any) => p.timeslot_id !== ts.id
+    );
+
+    // Ajouter les nouvelles préférences construites
+    finalPrefs.forEach(fp => {
+      rawPreferences.value[id].push({
+        resource_type: resourceType.value,
+        resource_id: id,
+        timeslot_id: ts.id,
+        preference_level: fp.preference_level,
+        week_type: fp.week_type,
+        period_ids: fp.period_ids
+      });
+    });
+  });
+
+  updateCombinedPreferences();
+
+  try {
+    await Promise.all(
+      ids.map(id =>
+        fetch('/api/generic/resource_preferences', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            resource_type: resourceType.value,
+            resource_id: id,
+            timeslot_id: ts.id,
+            preference_level: newLevel,
+            week_type: selectedWeekType.value,
+            period_ids: [...selectedPeriodIds.value]
+          }),
+        }).then(async res => {
+          if (!res.ok) {
+            const text = await res.text();
+            console.error('[paintCell] POST failed:', res.status, text, {
+              resource_type: resourceType.value,
+              resource_id: id,
+              timeslot_id: ts.id,
+              preference_level: newLevel,
+              week_type: selectedWeekType.value,
+              period_ids: [...selectedPeriodIds.value]
+            });
+            throw new Error(`HTTP ${res.status}: ${text}`);
+          }
+        })
+      )
+    );
+    await loadPreferences();
+  } catch (err) {
+    console.error('[paintCell] Error:', err);
+    // Rollback en cas d'erreur
+    rawPreferences.value = previousRawPrefs;
+    updateCombinedPreferences();
+    alert("Impossible d'enregistrer le vœu pour toutes les ressources sélectionnées. Veuillez réessayer.");
+  }
+}
+
+function getCellClass(day: number, hour: number): string {
+  if (!isTimeslotActive(day, hour)) {
+    return ''; // Laisse le fond transparent pour voir les hachures du BaseGrid
+  }
+  const key = `${day}-${hour}`;
+  const level = preferencesMap.value[key];
+  if (!level) return 'pref-level-neutral';
+  
+  if (level.endsWith('-hashed')) {
+    return `pref-level-${level.toLowerCase()}`;
+  }
+  
+  if (level === 'Preferred') return 'pref-level-preferred';
+  if (level === 'Undesirable') return 'pref-level-undesirable';
+  if (level === 'Unsuited') return 'pref-level-unsuited';
+  return 'pref-level-neutral';
+}
+
+function getCellCounter(day: number, hour: number): string {
+  const ids = resourceIds.value;
+  if (ids.length <= 1) return '';
+  
+  let nonNeutralCount = 0;
+  ids.forEach(id => {
+    const matches = findMatchingPreferences(id, day, hour);
+    if (matches.length > 0) {
+      nonNeutralCount++;
+    }
+  });
+  
+  if (nonNeutralCount === 0) return '';
+  return `${nonNeutralCount}/${ids.length}`;
+}
+
+function getCellLabel(day: number, hour: number): string {
+  const key = `${day}-${hour}`;
+  const level = preferencesMap.value[key];
+  if (resourceIds.value.length > 1) {
+    return getCellCounter(day, hour);
+  }
+  if (currentStandardDuration.value < 60) {
+    return ''; // pas de texte dans les sous-cellules de 15/30 min pour un seul prof, la couleur suffit
+  }
+  if (level === 'Preferred') return 'Vert / Préféré';
+  if (level === 'Undesirable') return 'Orange / Indésirable';
+  if (level === 'Unsuited') return 'Rouge / Indisponible';
+  if (level === 'Preferred-hashed') return 'Préféré (Partiel)';
+  if (level === 'Undesirable-hashed') return 'Indésirable (Partiel)';
+  if (level === 'Unsuited-hashed') return 'Indisponible (Partiel)';
+  if (level === 'Mixed-hashed') return 'Contraintes différentes';
+  return 'Neutre';
+}
+
+const isMouseDown = ref(false);
+
+const tooltipData = ref<{
+  visible: boolean;
+  x: number;
+  y: number;
+  day: number;
+  hour: number;
+  content: Array<{
+    resourceName: string;
+    details: Array<{
+      week: string;
+      level: string;
+      periods: string;
+      levelClass: string;
+    }>;
+  }>;
+} | null>(null);
+
+function hideTooltip() {
+  tooltipData.value = null;
+}
+
+function updateTooltip(day: number, hour: number, event: MouseEvent) {
+  if (isMouseDown.value || resourceIds.value.length === 0) {
+    tooltipData.value = null;
+    return;
+  }
+  
+  const key = `${day}-${hour}`;
+  const cellLevel = preferencesMap.value[key] || 'Neutral';
+  if (!cellLevel.endsWith('-hashed')) {
+    tooltipData.value = null;
+    return;
+  }
+  
+  const ts = findTimeslotAt(props.timeslots, day, hour);
+  if (!ts) {
+    tooltipData.value = null;
+    return;
+  }
+  
+  const content = resourceIds.value.map(id => {
+    const resOpt = resourceOptions.value.find(o => o.id === id);
+    const resourceName = resOpt ? resOpt.display_name : `Ressource ${id}`;
+    const prefs = (rawPreferences.value[id] || []).filter(p => p.timeslot_id === ts.id);
+    
+    const details = prefs.map(pref => {
+      const pNames = pref.period_ids && pref.period_ids.length > 0
+        ? pref.period_ids.map((pid: number) => {
+            const pObj = allPeriods.value.find(p => p.id === pid);
+            return pObj ? pObj.name : `Période ${pid}`;
+          }).join(', ')
+        : "Année entière";
+        
+      let weekLabel = 'Toutes semaines';
+      if (pref.week_type === 'A') weekLabel = 'Semaine A';
+      if (pref.week_type === 'B') weekLabel = 'Semaine B';
+      
+      let lvlLabel = 'Neutre';
+      if (pref.preference_level === 'Preferred') lvlLabel = 'Préféré';
+      if (pref.preference_level === 'Undesirable') lvlLabel = 'Indésirable';
+      if (pref.preference_level === 'Unsuited') lvlLabel = 'Indisponible';
+      
+      return {
+        week: weekLabel,
+        level: lvlLabel,
+        periods: pNames,
+        levelClass: `tooltip-level-${pref.preference_level.toLowerCase()}`
+      };
+    });
+    
+    if (details.length === 0) {
+      details.push({
+        week: 'Toutes semaines',
+        level: 'Neutre',
+        periods: 'Année entière',
+        levelClass: 'tooltip-level-neutral'
+      });
+    }
+    
+    return { resourceName, details };
+  });
+  
+  tooltipData.value = {
+    visible: true,
+    x: event.clientX + 15,
+    y: event.clientY + 15,
+    day,
+    hour,
+    content
+  };
+}
+
+function onCellMouseDown(day: number, hour: number, event: MouseEvent) {
+  if (event.button !== 0) return; // Seul le clic gauche dessine
+  event.preventDefault();
+  isMouseDown.value = true;
+  hideTooltip();
+  paintCell(day, hour);
+}
+
+function onCellMouseEnter(day: number, hour: number) {
+  if (isMouseDown.value) {
+    hideTooltip();
+    paintCell(day, hour);
+  }
+}
+
+function onCellMouseMove(day: number, hour: number, event: MouseEvent) {
+  if (isMouseDown.value) {
+    hideTooltip();
+    return;
+  }
+  updateTooltip(day, hour, event);
+}
+
+function onCellMouseLeave(day: number, hour: number) {
+  hideTooltip();
+}
+
+const handleGlobalMouseUp = () => {
+  isMouseDown.value = false;
+};
+
+// Sélectionne automatiquement la première ressource disponible pour le type courant quand les
+// sélecteurs sont visibles (mode standalone, hideSelectors=false — voir resourceType/resourceIds
+// ci-dessus) et qu'aucune ressource n'est encore choisie. Appelé au montage ET à chaque changement
+// de resourceOptions (ex: changement de resourceType, ou premier chargement de la liste).
+function autoSelectFirstResourceIfNone() {
+  if (!props.hideSelectors && resourceIds.value.length === 0 && resourceOptions.value.length > 0) {
+    resourceIds.value = [resourceOptions.value[0].id];
+    loadPreferences();
+  }
+}
+
+// currentStandardDuration vient désormais de useTimeslotGrid (system_settings partagé via
+// useGenericCache) — plus de fetch local dupliqué ici.
+onMounted(() => {
+  autoSelectFirstResourceIfNone();
+  window.addEventListener('mouseup', handleGlobalMouseUp);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('mouseup', handleGlobalMouseUp);
+});
+
+// Re-charger si les listes changent
+watch(resourceOptions, autoSelectFirstResourceIfNone);
+</script>
+
+<style scoped>
+.pref-grid-container {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 0;
+  overflow: hidden;
+  box-shadow: var(--shadow-md);
+  backdrop-filter: blur(12px);
+  padding: 0;
+  gap: 0;
+}
+
+.pref-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  background-color: var(--bg-surface);
+  border: none;
+  border-bottom: 1px solid var(--border-color);
+  padding: 12px 20px;
+  border-radius: 0;
+}
+
+.toolbar-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.selectors-group {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.selector-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.select-custom {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  padding: 6px 12px;
+  border-radius: var(--radius-lg);
+  outline: none;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  min-width: 180px;
+}
+
+.select-custom:focus {
+  border-color: var(--accent-primary);
+}
+
+.active-resource-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background-color: rgba(99, 102, 241, 0.1);
+  padding: 6px 14px;
+  border-radius: 20px;
+  border: 1px solid rgba(99, 102, 241, 0.2);
+}
+
+.active-resource-label {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.active-resource-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-primary);
+}
+
+.brush-palette {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.palette-label {
+  font-size: 13px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.brush-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.btn-brush {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  padding: 6px 12px;
+  border-radius: var(--radius-lg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-brush:hover {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--text-secondary);
+}
+
+.btn-brush.active {
+  color: var(--text-primary);
+}
+
+.btn-brush.brush-preferred.active {
+  background-color: rgba(16, 185, 129, 0.15);
+  border-color: var(--accent-success);
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.25);
+  color: var(--accent-success);
+}
+
+.btn-brush.brush-undesirable.active {
+  background-color: rgba(245, 158, 11, 0.15);
+  border-color: var(--accent-warning);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.25);
+  color: var(--accent-warning);
+}
+
+.btn-brush.brush-unsuited.active {
+  background-color: rgba(239, 68, 68, 0.15);
+  border-color: var(--accent-danger);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.25);
+  color: var(--accent-danger);
+}
+
+.btn-brush.brush-neutral.active {
+  background-color: var(--bg-surface);
+  border-color: var(--text-muted);
+  color: var(--text-primary);
+}
+
+.brush-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.bg-green { background-color: var(--accent-success); }
+.bg-orange { background-color: var(--accent-warning); }
+.bg-red { background-color: var(--accent-danger); }
+.bg-neutral { background-color: var(--text-secondary); }
+
+/* Grille */
+.grid-wrapper {
+  flex: 1;
+  overflow: auto;
+  border: none;
+  border-radius: 0;
+  background-color: var(--bg-secondary);
+  box-shadow: none;
+}
+
+.pref-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 40px;
+  text-align: center;
+  color: var(--text-secondary);
+  background-color: var(--bg-card);
+}
+
+.placeholder-icon {
+  font-size: 48px;
+  margin-bottom: 16px;
+  animation: float 2s ease-in-out infinite;
+}
+
+.placeholder-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+}
+
+.placeholder-subtitle {
+  font-size: 13.5px;
+  max-width: 320px;
+}
+
+@keyframes float {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(-8px); }
+}
+
+.timetable-grid {
+  display: grid;
+  height: 100%;
+  width: 100%;
+}
+
+.grid-header-cell {
+  background-color: var(--bg-surface);
+  border-bottom: 2px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+  position: sticky;
+  top: 0;
+  z-index: 3;
+}
+
+.grid-time-cell {
+  background-color: var(--bg-surface);
+  border-right: 2px solid var(--border-color);
+  border-bottom: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  position: sticky;
+  left: 0;
+  z-index: 2;
+}
+
+.corner-header-cell {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 4;
+}
+
+.grid-cell {
+  border-right: 1px solid var(--border-color);
+  border-bottom: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s;
+  position: relative;
+  background-color: var(--bg-card);
+}
+
+.sub-cell {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  transition: all 0.2s;
+}
+
+.sub-cell:not(:last-child) {
+  border-bottom: 1px dotted var(--border-color);
+}
+
+.clickable-cell {
+  cursor: url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' style='font-size: 24px;'%3E%3Ctext y='24'%3E🖌️%3C/text%3E%3C/svg%3E") 4 28, pointer;
+  user-select: none;
+}
+
+.clickable-cell:hover {
+  filter: brightness(1.15);
+  transform: scale(1.01);
+  z-index: 1;
+}
+
+/* Couleurs des voeux */
+.pref-level-preferred {
+  background-color: rgba(16, 185, 129, 0.12) !important;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: var(--accent-success);
+}
+
+.pref-level-undesirable {
+  background-color: rgba(245, 158, 11, 0.12) !important;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--accent-warning);
+}
+
+.pref-level-unsuited {
+  background-color: rgba(239, 68, 68, 0.12) !important;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--accent-danger);
+}
+
+.pref-level-neutral {
+  background-color: var(--bg-card) !important;
+  color: var(--text-muted);
+}
+
+/* Classes Hachurées */
+.pref-level-preferred-hashed {
+  background: repeating-linear-gradient(45deg, rgba(16, 185, 129, 0.05) 0px, rgba(16, 185, 129, 0.05) 6px, rgba(16, 185, 129, 0.25) 6px, rgba(16, 185, 129, 0.25) 12px) !important;
+  border: 1.5px dashed rgba(16, 185, 129, 0.5) !important;
+  color: var(--accent-success);
+}
+
+.pref-level-undesirable-hashed {
+  background: repeating-linear-gradient(45deg, rgba(245, 158, 11, 0.05) 0px, rgba(245, 158, 11, 0.05) 6px, rgba(245, 158, 11, 0.25) 6px, rgba(245, 158, 11, 0.25) 12px) !important;
+  border: 1.5px dashed rgba(245, 158, 11, 0.5) !important;
+  color: var(--accent-warning);
+}
+
+.pref-level-unsuited-hashed {
+  background: repeating-linear-gradient(45deg, rgba(239, 68, 68, 0.05) 0px, rgba(239, 68, 68, 0.05) 6px, rgba(239, 68, 68, 0.25) 6px, rgba(239, 68, 68, 0.25) 12px) !important;
+  border: 1.5px dashed rgba(239, 68, 68, 0.5) !important;
+  color: var(--accent-danger);
+}
+
+.pref-level-mixed-hashed {
+  background: repeating-linear-gradient(45deg, rgba(59, 130, 246, 0.05) 0px, rgba(59, 130, 246, 0.05) 6px, rgba(59, 130, 246, 0.25) 6px, rgba(59, 130, 246, 0.25) 12px) !important;
+  border: 1.5px dashed rgba(59, 130, 246, 0.5) !important;
+  color: var(--accent-secondary);
+}
+
+.cell-label {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Modal de Legende */
+.legend-modal-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  background-color: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+}
+
+.legend-modal-card {
+  width: 550px;
+  max-width: 90%;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.legend-modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 20px;
+  background-color: var(--accent-primary);
+  color: white;
+}
+
+.legend-modal-title {
+  font-size: 16px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-close-legend {
+  background: none;
+  border: none;
+  color: white;
+  font-size: 24px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.legend-modal-body {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.legend-tip {
+  background-color: var(--bg-secondary);
+  border-left: 4px solid var(--accent-primary);
+  padding: 12px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.legend-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.legend-color-box {
+  width: 60px;
+  height: 35px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background-color: var(--bg-card);
+}
+
+.legend-text {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  line-height: 1.4;
+  text-align: left;
+}
+
+.legend-modal-footer {
+  padding: 12px 20px;
+  background-color: var(--bg-surface);
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.btn-modal-close {
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  padding: 8px 16px;
+  border-radius: var(--radius-lg);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-modal-close:hover {
+  background-color: var(--border-color);
+}
+
+.btn-help {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  font-size: 16px;
+  cursor: pointer;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s;
+  color: var(--text-primary);
+}
+
+.btn-help:hover {
+  background-color: var(--border-color);
+  transform: scale(1.05);
+}
+
+/* Styles pour les boîtes de cours dans la légende */
+.cell-with-course {
+  border: 1.5px solid var(--text-primary);
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.cell-with-instances {
+  display: flex;
+  flex-direction: column;
+  padding: 2px;
+  background-color: var(--bg-secondary);
+}
+
+.instance-row {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 9px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  padding: 0 4px;
+}
+
+.pref-toolbar-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 20px;
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-color);
+  padding: 10px 20px;
+}
+
+.toolbar-sub-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.select-small {
+  min-width: 140px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+
+.checkbox-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+  background-color: var(--bg-secondary);
+  padding: 4px 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-color);
+  transition: all 0.2s;
+}
+
+.checkbox-wrapper:hover {
+  background-color: var(--border-color);
+}
+
+.checkbox-custom {
+  cursor: pointer;
+  accent-color: var(--accent-primary);
+}
+
+.checkbox-custom:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.checkbox-wrapper:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.checkbox-text {
+  font-weight: 500;
+}
+
+/* Tooltip Flottant */
+.pref-tooltip {
+  position: fixed;
+  z-index: 10000;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+  padding: 12px;
+  max-width: 320px;
+  pointer-events: none;
+  font-size: 12px;
+  color: var(--text-primary);
+  backdrop-filter: blur(8px);
+}
+
+.tooltip-title {
+  font-weight: 700;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: 4px;
+  color: var(--accent-primary);
+  font-size: 13px;
+}
+
+.tooltip-resource {
+  margin-bottom: 8px;
+}
+
+.tooltip-resource:last-child {
+  margin-bottom: 0;
+}
+
+.tooltip-resource-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.tooltip-detail-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  margin-bottom: 2px;
+}
+
+.tooltip-badge {
+  padding: 2px 6px;
+  border-radius: var(--radius-md);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.tooltip-level-preferred {
+  background-color: rgba(16, 185, 129, 0.15);
+  color: var(--accent-success);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.tooltip-level-undesirable {
+  background-color: rgba(245, 158, 11, 0.15);
+  color: var(--accent-warning);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.tooltip-level-unsuited {
+  background-color: rgba(239, 68, 68, 0.15);
+  color: var(--accent-danger);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.tooltip-level-neutral {
+  background-color: rgba(156, 163, 175, 0.15);
+  color: var(--text-muted);
+  border: 1px solid rgba(156, 163, 175, 0.3);
+}
+
+.tooltip-text {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+</style>

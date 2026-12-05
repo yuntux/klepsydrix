@@ -1,175 +1,505 @@
 <template>
-  <div class="grid-container">
-    <div class="grid-wrapper">
-      <div class="timetable-grid">
-        <!-- Coin supérieur gauche -->
-        <div class="grid-header-cell" style="position: sticky; left: 0; z-index: 3;">Horaire</div>
+  <div class="timetable-grid-wrapper" style="height: 100%; display: flex; flex-direction: column;">
+    <GridContainer
+      preferenceMode="readonly"
+      :timeslots="timeslots"
+      :showSidebar="true"
+      :schools="schools"
+      :teachers="teachers"
+      :divisions="divisions"
+      :classrooms="classrooms"
+      :schoolId="schoolId"
+      @update:schoolId="$emit('update:schoolId', $event)"
+      :periodTypes="periodTypes"
+      :periods="periods"
+      :periodTypeId="periodTypeId"
+      @update:periodTypeId="$emit('update:periodTypeId', $event)"
+      :periodIds="periodIds"
+      @update:periodIds="$emit('update:periodIds', $event)"
+      :selectedTeacherIds="selectedTeacherIds"
+      @update:selectedTeacherIds="$emit('update:selectedTeacherIds', $event)"
+      :selectedNonTeachingStaffIds="selectedNonTeachingStaffIds"
+      @update:selectedNonTeachingStaffIds="$emit('update:selectedNonTeachingStaffIds', $event)"
+      :selectedDivisionIds="selectedDivisionIds"
+      @update:selectedDivisionIds="$emit('update:selectedDivisionIds', $event)"
+      :selectedClassroomIds="selectedClassroomIds"
+      @update:selectedClassroomIds="$emit('update:selectedClassroomIds', $event)"
+      :weekType="weekType"
+      @update:weekType="$emit('update:weekType', $event)"
+      :autoTarget="autoTarget"
+      @update:autoTarget="$emit('update:autoTarget', $event)"
+      :layoutMode="layoutMode"
+      @update:layoutMode="$emit('update:layoutMode', $event)"
+      :placementAssistantActive="placementAssistantActive"
+      @update:placementAssistantActive="$emit('update:placementAssistantActive', $event)"
+      :hideResourceSelectors="false"
+      :hideSchoolSelector="false"
+      v-model:isDetailedView="isDetailedView"
+      :activeResources="activeResources"
+      :dragOverCells="activeDragCells"
+      :draggedCourseWeekType="draggedCourseWeekType"
+      @cell-dragover="onDragOver"
+      @cell-dragleave="onDragLeave"
+      @cell-drop="onDrop"
+    >
+      <template #actions>
+        <div class="controls-group" style="display: flex; gap: 12px; align-items: center;">
+          <div class="score-pill" :class="{ 'score-perfect': scoreData && scoreData.hard_score === 0 && scoreData.soft_score === 0, 'score-warning': scoreData && (scoreData.hard_score < 0 || scoreData.soft_score < 0) }" :title="scoreData ? scoreData.summary : 'En attente...'">
+            Score: {{ scoreData ? scoreData.hard_score : '?' }}H / {{ scoreData ? scoreData.soft_score : '?' }}S
+          </div>
 
-        <!-- En-têtes des jours (Lundi au Samedi) -->
-        <div v-for="day in days" :key="day.value" class="grid-header-cell">
-          {{ day.label }}
+          <BaseButton variant="secondary" @click="$emit('reset')" :disabled="loading">
+            Réinitialiser
+          </BaseButton>
         </div>
+      </template>
+      
+      <template #sidebar>
+        <Sidebar
+          :courses="courses"
+          :teachers="teachers"
+          :divisions="divisions"
+          :classrooms="classrooms"
+          :subjects="subjects"
+          :selectedCourseIds="selectedCourseIds"
+          :currentStandardDuration="currentStandardDuration"
+          @selectCourse="(id, ev) => $emit('selectCourse', id, ev)"
+          @dragstart="onDragStart"
+          @dragend="onDragEnd"
+        />
+      </template>
 
-        <!-- Lignes d'heures (8h à 17h) -->
-        <template v-for="hour in hours" :key="hour">
-          <!-- Cellule d'heure à gauche -->
-          <div class="grid-time-cell">
-            {{ hour }}h00 - {{ hour + 1 }}h00
+      <!-- Slot de contenu (Foreground) -->
+      <template #cell-content="{ day, time, resource }">
+        <CourseCard
+          v-for="course in getCoursesAt(day, time, resource)"
+          :key="course.id"
+          :course="course"
+          :isPlaced="true"
+          :overlapIndex="getOverlapInfo(course.id).index"
+          :overlapCount="getOverlapInfo(course.id).count"
+          :isSelected="(selectedCourseIds || []).includes(course.id)"
+          :subjects="subjects"
+          :height="getCourseHeight(course)"
+          :teachersText="(course.teacher_ids ? course.teacher_ids.map(id => getTeacherName(id)).join(', ') : '')"
+          :divisionsText="(course.division_ids ? course.division_ids.map(id => getDivisionName(id)).join(', ') : '')"
+          :classroomsText="(dataStore.courseClassroomIdsMap[course.id] || []).map(id => getClassroomName(id)).join(', ')"
+          @dragstart="onDragStart"
+          @dragend="onDragEnd"
+          @click="(id, ev) => $emit('selectCourse', id, ev)"
+          @togglePin="$emit('togglePin', $event)"
+          @unassign="$emit('unassign', $event)"
+        />
+      </template>
+
+      <!-- Overlay de chargement de la Heatmap (voir plan mode assisté) — la progression du
+           solveur, elle, vit désormais dans SolverProgressOverlay.vue (monté au niveau d'App.vue,
+           plein écran, pas scopé à ce panneau, voir architecture.md). -->
+      <template #overlay>
+        <div class="loader-overlay" v-if="isLoadingHeatmap">
+          <div class="spinner"></div>
+          <div style="color: #1e293b; font-weight: 500; font-size: 16px;">
+            Évaluation de la Heatmap...
           </div>
+        </div>
+      </template>
 
-          <!-- Cellules de la grille pour chaque jour -->
-          <div
-            v-for="day in days"
-            :key="day.value"
-            class="grid-cell"
-            :class="{ 'drag-over': isDragOver(day.value, hour) }"
-            @dragover.prevent="onDragOver($event, day.value, hour)"
-            @dragleave="onDragLeave(day.value, hour)"
-            @drop="onDrop($event, day.value, hour)"
-          >
-            <div
-              v-for="course in getCoursesAt(day.value, hour)"
-              :key="course.id"
-              class="placed-course"
-              :class="{ 'is-pinned-card': course.is_pinned }"
-              :style="{ backgroundColor: getCourseColor(course.subject) }"
-              draggable="true"
-              @dragstart="onDragStart($event, course.id)"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 4px;">
-                <span class="placed-subject">{{ course.subject }}</span>
-                <div style="display: flex; align-items: center; gap: 2px;">
-                  <!-- Bouton de verrouillage (Pin) -->
-                  <button @click.stop="$emit('togglePin', course.id)" class="pin-btn" :class="{ 'is-pinned': course.is_pinned }" :title="course.is_pinned ? 'Déverrouiller le cours' : 'Verrouiller le cours'">
-                    <svg v-if="course.is_pinned" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="lock-icon">
-                      <path fill-rule="evenodd" d="M12 1.5a5.25 5.25 0 0 0-5.25 5.25v3a3 3 0 0 0-3 3v6.75a3 3 0 0 0 3 3h10.5a3 3 0 0 0 3-3v-6.75a3 3 0 0 0-3-3v-3c0-2.9-2.35-5.25-5.25-5.25Zm3.75 8.25v-3a3.75 3.75 0 1 0-7.5 0v3h7.5Z" clip-rule="evenodd" />
-                    </svg>
-                    <svg v-else xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor" class="lock-icon">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M13.5 10.5V6.75a4.5 4.5 0 1 1 9 0v3.75M3.75 21.75h16.5a1.5 1.5 0 0 0 1.5-1.5V12a1.5 1.5 0 0 0-1.5-1.5H3.75A1.5 1.5 0 0 0 2.25 12v8.25a1.5 1.5 0 0 0 1.5 1.5Z" />
-                    </svg>
-                  </button>
-                  <!-- Bouton de retrait rapide (Unassign) -->
-                  <button @click.stop="$emit('unassign', course.id)" class="unassign-btn" title="Retirer de la grille">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
-
-              <div class="placed-meta">
-                <span v-if="viewMode !== 'teacher'">👤 {{ getTeacherName(course.teacher_id) }}</span>
-                <span v-if="viewMode !== 'division'">👥 {{ getDivisionName(course.division_id) }}</span>
-                <span v-if="viewMode !== 'classroom'">📍 {{ getClassroomName(course.classroom_id) }}</span>
-              </div>
-            </div>
-          </div>
-        </template>
-      </div>
-
-      <!-- Overlay de chargement -->
-      <div class="loader-overlay" v-if="loading">
-        <div class="spinner"></div>
-        <div style="color: #fff; font-weight: 500; font-size: 16px;">Calcul de l'emploi du temps optimal...</div>
-      </div>
-    </div>
+      <!-- Slot de fond (Background) -->
+      <template #cell-background="{ day, time }">
+        <div v-if="heatmapData[getCellKey(day, time)]" 
+             class="heatmap-overlay" 
+             :style="getHeatmapStyle(heatmapData[getCellKey(day, time)])"
+             :title="getHeatmapTooltip(heatmapData[getCellKey(day, time)])">
+        </div>
+      </template>
+    </GridContainer>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue';
-import { Course, Timeslot, Teacher, Division, Classroom } from '../types';
+import { ref, computed } from 'vue';
+import { Course, Timeslot, Teacher, NonTeachingStaff, Division, Classroom } from '../types';
+import BaseGrid from './BaseGrid.vue';
+import BaseTooltip from './BaseTooltip.vue';
+import BaseButton from './BaseButton.vue';
+import GridContainer from './GridContainer.vue';
+import Sidebar from './Sidebar.vue';
+import CourseCard from './CourseCard.vue';
+import { useTimeslotGrid, getTimeslotHour } from '../composables/useTimeslotGrid';
+import { apiFetch } from '../services/api';
 
 const props = defineProps<{
   courses: Course[];
   timeslots: Timeslot[];
   teachers: Teacher[];
+  nonTeachingStaffs: NonTeachingStaff[];
   divisions: Division[];
   classrooms: Classroom[];
-  viewMode: string;
-  selectedId: number | null;
+  subjects?: any[];
+  selectedTeacherIds: number[];
+  selectedNonTeachingStaffIds: number[];
+  selectedDivisionIds: number[];
+  selectedClassroomIds: number[];
+  weekType?: 'W' | 'A' | 'B';
   loading: boolean;
+  selectedCourseIds?: number[];
+  schools?: any[];
+  schoolId?: number | null;
+  scoreData?: any;
+  periodTypes?: any[];
+  periods?: any[];
+  periodTypeId?: number | null;
+  periodIds?: number[];
+  isDetailedView?: boolean;
+  autoTarget?: boolean;
+  layoutMode?: string;
+  placementAssistantActive?: boolean;
 }>();
+
+const isDetailedView = ref(false);
 
 const emit = defineEmits<{
-  (e: 'move', courseId: number, timeslotId: number, classroomId: number | null): void;
+  (e: 'move', courseId: number, timeslotId: number, weekType?: 'A' | 'B'): void;
   (e: 'unassign', courseId: number): void;
   (e: 'togglePin', courseId: number): void;
+  (e: 'selectCourse', courseId: number, event: MouseEvent): void;
+  (e: 'update:selectedTeacherIds', value: number[]): void;
+  (e: 'update:selectedNonTeachingStaffIds', value: number[]): void;
+  (e: 'update:selectedDivisionIds', value: number[]): void;
+  (e: 'update:selectedClassroomIds', value: number[]): void;
+  (e: 'update:weekType', value: 'W' | 'A' | 'B'): void;
+  (e: 'reset'): void;
+  (e: 'update:periodTypeId', value: number | null): void;
+  (e: 'update:periodIds', value: number[]): void;
+  (e: 'update:schoolId', value: number | null): void;
+  (e: 'update:isDetailedView', value: boolean): void;
+  (e: 'update:autoTarget', value: boolean): void;
+  (e: 'update:layoutMode', value: string): void;
+  (e: 'update:placementAssistantActive', value: boolean): void;
 }>();
 
-const days = [
-  { value: 1, label: 'Lundi' },
-  { value: 2, label: 'Mardi' },
-  { value: 3, label: 'Mercredi' },
-  { value: 4, label: 'Jeudi' },
-  { value: 5, label: 'Vendredi' },
-  { value: 6, label: 'Samedi' },
-];
+const { currentStandardDuration, getCellKey } = useTimeslotGrid();
 
-const hours = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+const activeResources = computed(() => {
+  if (props.layoutMode !== 'resource_columns' && props.layoutMode !== 'resource_grids') return [];
+  
+  const res: { type: string, id: number, display_name: string }[] = [];
+  props.selectedTeacherIds.forEach(id => {
+    res.push({ type: 'teacher', id, display_name: _getTeacherName(props.teachers, id) });
+  });
+  props.selectedDivisionIds.forEach(id => {
+    res.push({ type: 'division', id, display_name: _getDivisionName(props.divisions, id) });
+  });
+  props.selectedClassroomIds.forEach(id => {
+    res.push({ type: 'classroom', id, display_name: _getClassroomName(props.classrooms, id) });
+  });
+  props.selectedNonTeachingStaffIds.forEach(id => {
+    res.push({ type: 'non_teaching_staff', id, display_name: _getNonTeachingStaffName(props.nonTeachingStaffs, id) });
+  });
+  return res;
+});
 
+function getCourseHeight(course: Course) {
+  const duration = course.duration_minutes || 30;
+  const span = duration / currentStandardDuration.value;
+  return `calc(${span} * 100% - 8px + ${span - 1}px)`;
+}
 const activeDragCells = ref<Record<string, boolean>>({});
 
-function getCellKey(day: number, hour: number): string {
-  return `${day}-${hour}`;
-}
+// Cours en cours de glisser-déposer (défini au dragstart, effacé au dragend) — sa semaine pilote
+// le split de colonnes A/B de BaseGrid.vue (voir attribution_week_type_auto.md, Phase B), sa
+// durée pilote l'étendue de l'ombre portée (voir onDragOver/onDragLeave ci-dessous). Ne peut pas
+// être lu depuis dataTransfer pendant le survol (dragover) pour des raisons de sécurité
+// navigateur (getData n'est disponible qu'au drop) — d'où cet état local dédié.
+const draggedCourse = ref<Course | null>(null);
+const draggedCourseWeekType = computed(() => draggedCourse.value?.week_type || null);
 
-function isDragOver(day: number, hour: number): boolean {
-  return !!activeDragCells.value[getCellKey(day, hour)];
-}
+const heatmapData = ref<Record<string, any>>({});
+const isLoadingHeatmap = ref<boolean>(false);
+// Depuis la mise en cache du SolverFactory (voir backend/experimental_java_heatmap/README.md
+// § 5.1), la Heatmap répond typiquement en 100-500ms — trop court pour afficher un sablier sans
+// qu'il ne "clignote" (apparaît et disparaît quasi instantanément, plus perturbant qu'utile).
+// On ne montre donc le spinner que si la requête dépasse ce délai ; en dessous, la mise à jour
+// de la grille paraît instantanée. Pattern standard (GitHub, Gmail...) pour ce cas précis.
+const HEATMAP_SPINNER_DELAY_MS = 300;
+let heatmapSpinnerTimer: ReturnType<typeof setTimeout> | null = null;
 
-function onDragOver(event: DragEvent, day: number, hour: number) {
-  activeDragCells.value[getCellKey(day, hour)] = true;
-}
-
-function onDragLeave(day: number, hour: number) {
-  activeDragCells.value[getCellKey(day, hour)] = false;
-}
-
-function getTimeslot(day: number, hour: number): Timeslot | undefined {
-  return props.timeslots.find(ts => ts.day_of_week === day && ts.hour === hour);
-}
-
-function getCoursesAt(day: number, hour: number): Course[] {
-  const ts = getTimeslot(day, hour);
-  if (!ts) return [];
-
-  return props.courses.filter(course => {
-    if (course.timeslot_id !== ts.id) return false;
-
-    if (props.viewMode === 'division') {
-      return course.division_id === props.selectedId;
-    } else if (props.viewMode === 'teacher') {
-      return course.teacher_id === props.selectedId;
-    } else if (props.viewMode === 'classroom') {
-      return course.classroom_id === props.selectedId;
+import { watch } from 'vue';
+import { useDataStore } from '../stores/data';
+const dataStore = useDataStore();
+// Watcher pour le heatmap
+watch(() => [props.placementAssistantActive, props.selectedCourseIds], async ([isActive, courseIds]) => {
+  if (heatmapSpinnerTimer) {
+    clearTimeout(heatmapSpinnerTimer);
+    heatmapSpinnerTimer = null;
+  }
+  if (isActive && courseIds && (courseIds as number[]).length === 1) {
+    const courseId = (courseIds as number[])[0];
+    heatmapSpinnerTimer = setTimeout(() => {
+      isLoadingHeatmap.value = true;
+    }, HEATMAP_SPINNER_DELAY_MS);
+    try {
+      const response = await apiFetch(`/api/timetable/courses/${courseId}/heatmap`);
+      if (response.ok) {
+        const data = await response.json();
+        const mappedData: Record<string, any> = {};
+        for (const [tsIdStr, scoreInfo] of Object.entries(data)) {
+          const tsId = parseInt(tsIdStr);
+          const ts = dataStore.timeslotMap[tsId];
+          if (ts) {
+            mappedData[getCellKey(ts.day_of_week, getTimeslotHour(ts))] = scoreInfo;
+          }
+        }
+        heatmapData.value = mappedData;
+      }
+    } catch (e) {
+      console.error("Erreur Heatmap", e);
+    } finally {
+      if (heatmapSpinnerTimer) {
+        clearTimeout(heatmapSpinnerTimer);
+        heatmapSpinnerTimer = null;
+      }
+      isLoadingHeatmap.value = false;
     }
-    return false;
-  });
-}
+  } else {
+    heatmapData.value = {};
+  }
+}, { deep: true });
 
-function getTeacherName(id: number) {
-  return props.teachers.find(t => t.id === id)?.name || 'Prof';
-}
-
-function getDivisionName(id: number) {
-  return props.divisions.find(d => d.id === id)?.name || 'Classe';
-}
-
-function getClassroomName(id: number | null) {
-  if (id === null) return 'Non affectée';
-  return props.classrooms.find(c => c.id === id)?.name || 'Salle';
-}
-
-function onDragStart(event: DragEvent, courseId: number) {
-  if (event.dataTransfer) {
-    event.dataTransfer.setData('text/plain', courseId.toString());
-    event.dataTransfer.effectAllowed = 'move';
+function getHeatmapStyle(scoreInfo: any) {
+  if (scoreInfo.hard < 0) {
+    return { backgroundColor: 'rgba(239, 68, 68, 0.15)' }; // Red
+  } else if (scoreInfo.soft < 0) {
+    return { backgroundColor: 'rgba(245, 158, 11, 0.15)' }; // Orange
+  } else {
+    return { backgroundColor: 'rgba(16, 185, 129, 0.15)' }; // Green
   }
 }
 
-function onDrop(event: DragEvent, day: number, hour: number) {
-  activeDragCells.value[getCellKey(day, hour)] = false;
+function getHeatmapTooltip(scoreInfo: any) {
+  let tooltip = `Score: Hard ${scoreInfo.hard}, Soft ${scoreInfo.soft}\n`;
+  if (scoreInfo.reasons && scoreInfo.reasons.length > 0) {
+    tooltip += "Explications :\n";
+    scoreInfo.reasons.forEach((r: any) => {
+      tooltip += `- ${r.name} (H: ${r.impact_hard}, S: ${r.impact_soft})\n`;
+    });
+  } else {
+    tooltip += "Aucune contrainte déclenchée.";
+  }
+  return tooltip;
+}
+
+// Cases occupées par le cours glissé s'il était déposé en partant de (day, hour) — de son début
+// à sa fin, pas seulement le créneau survolé — pour que l'ombre portée prévisualise fidèlement
+// tout l'emplacement final, pas juste son point de départ.
+function occupiedCellSuffixes(day: number, hour: number, weekHalf?: 'A' | 'B'): string[] {
+  const stepHours = currentStandardDuration.value / 60;
+  const duration = draggedCourse.value?.duration_minutes || currentStandardDuration.value;
+  const steps = Math.max(1, Math.round(duration / currentStandardDuration.value));
+  const suffix = weekHalf ? `-${weekHalf}` : '';
+  const keys: string[] = [];
+  for (let i = 0; i < steps; i++) {
+    keys.push(getCellKey(day, hour + i * stepHours) + suffix);
+  }
+  return keys;
+}
+
+function onDragOver(day: number, hour: number, event: DragEvent, weekHalf?: 'A' | 'B') {
+  occupiedCellSuffixes(day, hour, weekHalf).forEach(key => { activeDragCells.value[key] = true; });
+}
+
+function onDragLeave(day: number, hour: number, event: DragEvent, weekHalf?: 'A' | 'B') {
+  occupiedCellSuffixes(day, hour, weekHalf).forEach(key => { activeDragCells.value[key] = false; });
+}
+
+function getTimeslot(day: number, hour: number): Timeslot | undefined {
+  return dataStore.getTimeslot(day, hour);
+}
+
+const parentIdsSet = computed(() => {
+  return new Set(props.courses.map(c => c.parent_id).filter(id => id != null));
+});
+
+const displayedCourses = computed(() => {
+  const selectedWeek = props.weekType || 'W';
+  return props.courses.filter(course => {
+    if (!course.timeslot_id) return false;
+
+    // Filtre de granularité
+    if (isDetailedView.value) {
+      if (parentIdsSet.value.has(course.id)) return false; // detailed: exclut les parents
+    } else {
+      if (course.parent_id !== null) return false; // compact: exclut les enfants
+    }
+
+    // Filtre par semaine
+    if (selectedWeek !== 'W') {
+      const courseWeek = course.week_type || 'W';
+      if (courseWeek !== 'W' && courseWeek !== selectedWeek) return false;
+    }
+
+    const noSelection = props.selectedTeacherIds.length === 0 && props.selectedDivisionIds.length === 0 && props.selectedClassroomIds.length === 0 && props.selectedNonTeachingStaffIds.length === 0;
+
+    const isTeacherMatch = props.selectedTeacherIds.length > 0 && course.teacher_ids && course.teacher_ids.some(id => props.selectedTeacherIds.includes(id));
+    const isDivisionMatch = props.selectedDivisionIds.length > 0 && course.division_ids && course.division_ids.some(id => props.selectedDivisionIds.includes(id));
+    const courseClassroomIds = dataStore.courseClassroomIdsMap[course.id] || [];
+    const isClassroomMatch = props.selectedClassroomIds.length > 0 && courseClassroomIds.some(id => props.selectedClassroomIds.includes(id));
+    const isNonTeachingMatch = props.selectedNonTeachingStaffIds.length > 0 && course.non_teaching_staff_ids && course.non_teaching_staff_ids.some(id => props.selectedNonTeachingStaffIds.includes(id));
+
+    return noSelection || isTeacherMatch || isDivisionMatch || isClassroomMatch || isNonTeachingMatch;
+  });
+});
+
+const timeslotMap = computed(() => {
+  const map = new Map<number, Timeslot>();
+  props.timeslots.forEach(ts => map.set(ts.id, ts));
+  return map;
+});
+
+const overlapInfoMap = computed(() => {
+  const info = new Map<string, { index: number, count: number }>();
+  
+  const computeClusterInfo = (coursesSubset: any[], prefixKey: string) => {
+    const coursesByDay = new Map<number, any[]>();
+    coursesSubset.forEach(c => {
+      const ts = timeslotMap.value.get(c.timeslot_id!);
+      if (!ts) return;
+      const start = getTimeslotHour(ts);
+      if (!coursesByDay.has(ts.day_of_week)) coursesByDay.set(ts.day_of_week, []);
+      coursesByDay.get(ts.day_of_week)!.push({
+        course: c,
+        start,
+        end: start + (c.duration_minutes || 0) / 60
+      });
+    });
+
+    for (const dayCourses of coursesByDay.values()) {
+      dayCourses.sort((a, b) => a.start - b.start || b.end - a.end);
+      let currentCluster: any[] = [];
+      let clusterEnd = 0;
+      
+      const processCluster = (cluster: any[]) => {
+        if (cluster.length === 0) return;
+        const columns: any[][] = [];
+        for (const item of cluster) {
+          let placed = false;
+          for (let i = 0; i < columns.length; i++) {
+            const col = columns[i];
+            const lastItemInCol = col[col.length - 1];
+            if (lastItemInCol.end <= item.start + 0.001) {
+              col.push(item);
+              placed = true;
+              break;
+            }
+          }
+          if (!placed) columns.push([item]);
+        }
+        const count = columns.length;
+        for (let i = 0; i < columns.length; i++) {
+          for (const item of columns[i]) {
+            info.set(`${prefixKey}_${item.course.id}`, { index: i, count: count });
+          }
+        }
+      };
+      
+      for (const item of dayCourses) {
+        if (currentCluster.length === 0) {
+          currentCluster.push(item);
+          clusterEnd = item.end;
+        } else {
+          if (item.start < clusterEnd - 0.001) {
+            currentCluster.push(item);
+            clusterEnd = Math.max(clusterEnd, item.end);
+          } else {
+            processCluster(currentCluster);
+            currentCluster = [item];
+            clusterEnd = item.end;
+          }
+        }
+      }
+      processCluster(currentCluster);
+    }
+  };
+
+  if (props.layoutMode === 'merged' || activeResources.value.length === 0) {
+    computeClusterInfo(displayedCourses.value, 'merged');
+  } else {
+    // Mode dégroupé (ressource_grids ou ressource_columns) : on calcule les chevauchements colonne par colonne
+    for (const res of activeResources.value) {
+      const subset = displayedCourses.value.filter(c => {
+        if (res.type === 'teacher') return c.teacher_ids && c.teacher_ids.includes(res.id);
+        if (res.type === 'division') return c.division_ids && c.division_ids.includes(res.id);
+        if (res.type === 'classroom') return (dataStore.courseClassroomIdsMap[c.id] || []).includes(res.id);
+        if (res.type === 'non_teaching_staff') return c.non_teaching_staff_ids && c.non_teaching_staff_ids.includes(res.id);
+        return false;
+      });
+      computeClusterInfo(subset, `${res.type}_${res.id}`);
+    }
+  }
+  
+  return info;
+});
+
+function getOverlapInfo(courseId: number, resource?: { type: string, id: number }) {
+  const prefix = (props.layoutMode === 'merged' || !resource) ? 'merged' : `${resource.type}_${resource.id}`;
+  return overlapInfoMap.value.get(`${prefix}_${courseId}`) || { index: 0, count: 1 };
+}
+
+function getCoursesAt(day: number, hour: number, resource?: { type: string, id: number }): Course[] {
+  const ts = getTimeslot(day, hour);
+  if (!ts) return [];
+  
+  let result = displayedCourses.value.filter(c => c.timeslot_id === ts.id);
+  
+  if (resource) {
+    if (resource.type === 'teacher') result = result.filter(c => c.teacher_ids && c.teacher_ids.includes(resource.id));
+    if (resource.type === 'division') result = result.filter(c => c.division_ids && c.division_ids.includes(resource.id));
+    if (resource.type === 'classroom') result = result.filter(c => (dataStore.courseClassroomIdsMap[c.id] || []).includes(resource.id));
+    if (resource.type === 'non_teaching_staff') result = result.filter(c => c.non_teaching_staff_ids && c.non_teaching_staff_ids.includes(resource.id));
+  }
+  
+  return result;
+}
+
+import { getTeacherName as _getTeacherName, getDivisionName as _getDivisionName, getClassroomName as _getClassroomName, getNonTeachingStaffName as _getNonTeachingStaffName, onCourseDragStart } from '../utils/resourceFormatters';
+
+function getTeacherName(id: number) {
+  return _getTeacherName(props.teachers, id);
+}
+
+function getDivisionName(id: number) {
+  return _getDivisionName(props.divisions, id);
+}
+
+function getClassroomName(id: number | null) {
+  return _getClassroomName(props.classrooms, id);
+}
+
+function onDragStart(event: DragEvent, courseId: number) {
+  onCourseDragStart(event, courseId);
+  draggedCourse.value = props.courses.find(c => c.id === courseId) || null;
+}
+
+function onDragEnd() {
+  draggedCourse.value = null;
+  // Filet de sécurité : drop() ne déclenche jamais dragleave sur sa propre cible (l'un ou
+  // l'autre se produit, jamais les deux — voir la spec HTML5 Drag and Drop), donc la case sur
+  // laquelle le cours atterrit restait grisée indéfiniment sans ce nettoyage global. dragend se
+  // déclenche systématiquement en tout dernier, quelle que soit l'issue du glisser (drop réussi,
+  // annulé, relâché hors zone valide) — un seul point de nettoyage suffit, pas besoin de traquer
+  // précisément quelles cases éteindre au cas par cas.
+  activeDragCells.value = {};
+}
+
+function onDrop(day: number, hour: number, event: DragEvent, weekHalf?: 'A' | 'B') {
+  // Nettoyage synchrone ICI plutôt que de compter uniquement sur onDragEnd (dragend) : déplacer
+  // un cours déjà placé fait changer sa cellule de rendu (retiré de l'ancienne case, ajouté à la
+  // nouvelle — des blocs v-for différents, pas un simple réordonnancement), donc le nœud DOM
+  // source peut être détruit par la réactivité Vue avant que le navigateur n'ait dispatché
+  // dragend dessus — auquel cas dragend ne se déclenche jamais et le nettoyage n'arrivait pas.
+  // onDragEnd reste nécessaire pour le cas d'un glisser annulé (aucun drop, Échap, hors zone).
+  activeDragCells.value = {};
+
   const ts = getTimeslot(day, hour);
   if (!ts) return;
 
@@ -177,41 +507,14 @@ function onDrop(event: DragEvent, day: number, hour: number) {
   if (!courseIdStr) return;
 
   const courseId = Number(courseIdStr);
-  
-  // Déterminer la salle
-  let classroomId: number | null = null;
-  if (props.viewMode === 'classroom') {
-    classroomId = props.selectedId;
-  } else {
-    // Choisir la première salle disponible sur ce créneau
-    const occupiedClassroomIds = props.courses
-      .filter(c => c.timeslot_id === ts.id && c.id !== courseId)
-      .map(c => c.classroom_id);
-    const freeClassroom = props.classrooms.find(clr => !occupiedClassroomIds.includes(clr.id));
-    classroomId = freeClassroom ? freeClassroom.id : (props.classrooms[0]?.id || null);
-  }
 
-  emit('move', courseId, ts.id, classroomId);
+  // weekHalf n'est fourni que si le cours glissé n'est pas W (zones de dépose scindées, voir
+  // BaseGrid.vue) — un cours W n'envoie jamais de week_type, il garde sa valeur (voir aussi la
+  // garde backend Course.update() qui refuse toute bascule W->A/B "lors du placement").
+  emit('move', courseId, ts.id, weekHalf);
 }
 
-// Couleurs harmonieuses et contrastées pour les matières
-const subjectColors: Record<string, string> = {
-  'Mathématiques': 'rgba(99, 102, 241, 0.25)', // Indigo
-  'Français': 'rgba(236, 72, 153, 0.25)', // Pink
-  'Histoire-Géo': 'rgba(245, 158, 11, 0.25)', // Amber
-  'Sciences': 'rgba(16, 185, 129, 0.25)', // Emerald
-  'Anglais': 'rgba(6, 182, 212, 0.25)', // Cyan
-  'Arts Plastiques': 'rgba(139, 92, 246, 0.25)', // Purple
-  'Musique': 'rgba(244, 63, 94, 0.25)', // Rose
-  'Technologie': 'rgba(14, 165, 233, 0.25)', // Sky
-  'E.P.S.': 'rgba(101, 163, 13, 0.25)', // Lime
-  'Physique-Chimie': 'rgba(20, 184, 166, 0.25)', // Teal
-  'S.V.T.': 'rgba(34, 197, 94, 0.25)', // Green
-};
-
-function getCourseColor(subject: string): string {
-  return subjectColors[subject] || 'rgba(107, 114, 128, 0.25)';
-}
+// Les couleurs des cours proviennent maintenant directement de la base de données (champ subject.color)
 </script>
 
 <style scoped>
@@ -221,7 +524,7 @@ function getCourseColor(subject: string): string {
   color: var(--text-muted);
   cursor: pointer;
   padding: 2px;
-  border-radius: 4px;
+  border-radius: var(--radius-md);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -243,7 +546,7 @@ function getCourseColor(subject: string): string {
   color: var(--text-muted);
   cursor: pointer;
   padding: 2px;
-  border-radius: 4px;
+  border-radius: var(--radius-md);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -251,7 +554,7 @@ function getCourseColor(subject: string): string {
   opacity: 0.6;
 }
 .pin-btn:hover, .pin-btn.is-pinned {
-  color: var(--accent-warning, #f59e0b);
+  color: var(--accent-warning, var(--accent-warning));
   opacity: 1;
 }
 .pin-btn.is-pinned {
@@ -262,6 +565,17 @@ function getCourseColor(subject: string): string {
   height: 12px;
 }
 .placed-course.is-pinned-card {
-  border-left: 3px solid var(--accent-warning, #f59e0b) !important;
+  border-left: 3px solid var(--accent-warning, var(--accent-warning)) !important;
+}
+
+.heatmap-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: auto;
+  z-index: 1;
+  transition: background-color 0.2s ease;
 }
 </style>

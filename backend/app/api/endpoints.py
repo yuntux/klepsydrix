@@ -1,134 +1,287 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from typing import Dict, Any
+from sqlalchemy import select
+from typing import Dict, Any, Optional
 
 from backend.app.core.database import get_db
+from backend.app.core import db_registry
+from backend.app.api.generic import sqla_to_dict
 from backend.app.models.teacher import Teacher
 from backend.app.models.classroom import Classroom
 from backend.app.models.division import Division
 from backend.app.models.timeslot import Timeslot
 from backend.app.models.course import Course
-from backend.app.solver.solver import start_solve_timetable_async, SolverState
+from backend.app.models.course_classroom_requirement import CourseClassroomRequirement
+from backend.app.models.non_teaching_staff import NonTeachingStaff
+from backend.app.models.group import Group
+from backend.app.models.constraint import ResourceConstraint, SubjectToSubjectConstraint
+from backend.app.solver.solver import (
+    start_course_placement_async,
+    start_classroom_assignment_async,
+    SolverState,
+)
+
 router = APIRouter(prefix="/api/timetable")
 
-@router.get("", response_model=Dict[str, Any])
-def get_timetable(db: Session = Depends(get_db)):
-    teachers = db.query(Teacher).all()
-    classrooms = db.query(Classroom).all()
-    divisions = db.query(Division).all()
-    timeslots = db.query(Timeslot).all()
-    courses = db.query(Course).all()
 
-    return {
-        "teachers": [t.to_dict() if hasattr(t, "to_dict") else {"id": t.id, "name": t.name} for t in teachers],
-        "classrooms": [c.to_dict() if hasattr(c, "to_dict") else {"id": c.id, "name": c.name, "capacity": c.capacity} for c in classrooms],
-        "divisions": [d.to_dict() if hasattr(d, "to_dict") else {"id": d.id, "name": d.name} for d in divisions],
-        "timeslots": [ts.to_dict() if hasattr(ts, "to_dict") else {"id": ts.id, "day_of_week": ts.day_of_week, "hour": ts.hour} for ts in timeslots],
-        "courses": [
-            {
-                "id": c.id,
-                "subject": c.subject,
-                "teacher_id": c.teacher_id,
-                "division_id": c.division_id,
-                "timeslot_id": c.timeslot_id,
-                "classroom_id": c.classroom_id,
-                "is_pinned": c.is_pinned,
-            }
-            for c in courses
-        ],
-    }
+def _require_course_access(db: Session, operation: str):
+    """
+    Ces routes ne passent pas par le CRUD générique (score/heatmap/simulate calculent des données
+    dérivées, solve/stop pilotent un thread, reset/simulate/apply-change interrogent Course
+    directement plutôt que via Course.read()) — donc aucune protection automatique du moteur de
+    droits (voir base.py::CRUDMixin) ne s'applique ici. Vérification explicite, portant sur le
+    MODÈLE Course : ces routes agissent sur TOUS les cours à la fois, jamais sur un cours précis.
+
+    D'où un traitement dissymétrique entre lecture et écriture (voir architecture.md §18.F) :
+    - **lecture** (score, heatmap, simulate-change) : le droit `perm_read` suffit. Un domaine
+      restrictif n'est pas appliqué — ces routes renvoient des agrégats calculés sur l'ensemble
+      des cours, limite assumée et documentée ;
+    - **écriture** (placement, attribution des salles, stop, reset, apply-change) : le droit
+      `perm_write` ne suffit PAS s'il est assorti d'un domaine. Un domaine signifie « vous
+      pouvez écrire sur CE sous-ensemble » ; or ces routes ne savent pas se restreindre à un
+      sous-ensemble. Les laisser passer reviendrait à écrire sur des cours hors du domaine —
+      exactement ce que le domaine interdit. Refus, plutôt qu'une écriture qui déborde.
+
+    **Fail-closed sur le drapeau absent**, contrairement au reste du moteur de droits (base.py,
+    generic.py::_check_rpc_access) qui traite son absence comme un mode système légitime. La
+    différence tient au point d'appel : ces fonctions-là sont aussi traversées par du code interne
+    (seed, cascades, `@constrains`, solveur), qui doit voir toutes les données ; `_require_course_
+    access` n'est appelée QUE depuis des routes HTTP, où `current_db_user` a nécessairement déjà
+    posé le drapeau (dépendance de routeur, garantie au démarrage par `core/route_guard.py`). Un
+    drapeau absent ici ne peut donc signaler qu'un câblage cassé — cas où laisser passer une
+    résolution ou une remise à zéro sur l'intégralité des cours serait le pire des comportements.
+    """
+    user_id = getattr(db, "klepsydrix_user_id", None)
+    if user_id is None:
+        raise RuntimeError(
+            "_require_course_access appelée sans db.klepsydrix_user_id : cette fonction n'est "
+            "appelée que depuis des routes HTTP, où current_db_user pose toujours le drapeau. "
+            "Son absence signale un câblage de routage cassé, pas un mode système légitime."
+        )
+    from backend.app.core.access_control import access_domain_clause
+    from backend.app.models.user import User
+    user = db.get(User, user_id)
+    has_access, clause = access_domain_clause(db, Course, user, operation)
+    if not has_access:
+        raise HTTPException(status_code=403, detail=f"Droit « {operation} » refusé sur courses.")
+    # clause None = droit total (au moins une ligne ir_model_access sans domaine) ; non-None =
+    # restreint à un sous-ensemble, incompatible avec une action globale.
+    if operation != "read" and clause is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Cette action porte sur l'ensemble des cours, or votre droit d'écriture est "
+                   "restreint à une partie d'entre eux.",
+        )
+
+# GET "" (collation teachers/classrooms/divisions/timeslots/courses/non_teaching_staffs en un
+# round-trip) a été retiré : le frontend appelle désormais directement l'API générique pour
+# chacune de ces ressources (voir App.vue::loadData, architecture.md §15.U) — même filtre
+# school_id, mêmes données (en mieux : sqla_to_dict() sérialise plus de champs que les dicts à la
+# main que cet endpoint construisait ici). Le seul filtre non trivial (timeslots "actifs") est
+# désormais une hybrid_property générique (Timeslot.active, voir timeslot.py) plutôt qu'une
+# logique bespoke à cet endpoint.
 
 @router.get("/status")
-def get_status():
-    return {"status": SolverState.get_status()}
+def get_status(db: Session = Depends(get_db)):
+    return SolverState.get_snapshot(db_registry.slug_for_session(db))
 
-from backend.app.solver.solver import explain_timetable_score
+from backend.app.solver.solver import explain_timetable_score, calculate_course_heatmap
 
 @router.get("/score")
-def get_score(db: Session = Depends(get_db)):
-    return explain_timetable_score(db)
+def get_score(school_id: Optional[int] = None, db: Session = Depends(get_db)):
+    _require_course_access(db, "read")
+    return explain_timetable_score(db, school_id)
 
-@router.post("/solve")
-def solve():
-    start_solve_timetable_async()
-    return {"status": "success", "message": "Résolution asynchrone démarrée."}
+@router.get("/courses/{course_id}/heatmap")
+def get_course_heatmap(course_id: int, school_id: Optional[int] = None, db: Session = Depends(get_db)):
+    _require_course_access(db, "read")
+    return calculate_course_heatmap(db, course_id, school_id)
 
 @router.post("/stop")
-def stop_solve():
-    SolverState.stop_solving()
-    return {"status": "success", "message": "Résolution interrompue."}
+def stop_solve(db: Session = Depends(get_db)):
+    _require_course_access(db, "write")
+    SolverState.stop_solving(db_registry.slug_for_session(db))
+    # Annule aussi bien une résolution encore en file d'attente qu'une résolution déjà en cours
+    # (voir SolverState.stop_solving) — message générique pour les deux cas. Vaut aussi pour les
+    # 3 nouveaux points d'entrée ci-dessous et pour le pipeline /optimize (voir
+    # SolverState.stop_solving/is_stop_requested, plan salles §4, cas limite documenté dans
+    # solver.py::_run_job_phases).
+    return {"status": "success", "message": "Résolution annulée."}
+
+@router.post("/course-placement")
+def course_placement(school_id: Optional[int] = None, db: Session = Depends(get_db)):
+    """Endpoint 2 (plan salles §4) — remplace « Générer » : résout uniquement timeslot/week_type
+    (domaine COURSE_PLACEMENT), s'arrête dès la 1ère solution faisable."""
+    _require_course_access(db, "write")
+    start_course_placement_async(school_id, slug=db_registry.slug_for_session(db))
+    return {"status": "success", "message": "Placement automatique demandé."}
+
+@router.post("/classroom-assignment")
+def classroom_assignment(school_id: Optional[int] = None, db: Session = Depends(get_db)):
+    """Endpoint 3 (plan salles §4) — « Attribuer les salles » : résout la salle précise (domaine
+    CLASSROOM_ASSIGNMENT) sur tous les cours porteurs d'une exigence de groupe."""
+    _require_course_access(db, "write")
+    start_classroom_assignment_async(school_id, slug=db_registry.slug_for_session(db))
+    return {"status": "success", "message": "Attribution des salles demandée."}
 
 @router.post("/reset")
 def reset(db: Session = Depends(get_db)):
-    courses = db.query(Course).all()
+    _require_course_access(db, "write")
+    courses = db.execute(select(Course)).scalars().unique().all()
     for c in courses:
-        c.timeslot_id = None
-        c.classroom_id = None
-        c.is_pinned = False
-    db.commit()
+        c.update(db, {
+            "timeslot_id": None,
+            "is_pinned": False
+        })
     return {"status": "success"}
 
 
 from pydantic import BaseModel
-from typing import Optional
+
+# Endpoint 4a/4b (« Optimiser l'emploi du temps », plan salles §4/§5) : pas de route REST ici —
+# porté par WizardOptimizeTimetable (backend/app/models/wizard_optimize_timetable.py, TransientModel
+# singleton) + GenericWizard.vue via l'appel de méthode d'instance générique existant
+# (/api/generic/wizard_optimize_timetables/1/call/rpc_start_optimize), même mécanisme que
+# WizardCourseGeneration pour « Générer les cours » — pas de nouvelle route ni de nouveau widget.
+
 
 class CourseUpdate(BaseModel):
     timeslot_id: Optional[int] = None
-    classroom_id: Optional[int] = None
     is_pinned: Optional[bool] = None
+    # Collection possédée (commandes façon Odoo, voir CRUDMixin._apply_owned_collection_commands)
+    # : id nu à conserver, ou {"classroom_id": X, "quantity": N} à créer — pas une simple liste
+    # d'ids de salle depuis le retrait de course_classrooms (M2M) au profit de
+    # CourseClassroomRequirement (quantity).
+    classroom_requirement_ids: Optional[list] = None
+    week_type: Optional[str] = None
 
 @router.put("/courses/{course_id}")
 def update_course(course_id: int, payload: CourseUpdate, db: Session = Depends(get_db)):
-    course = db.query(Course).filter(Course.id == course_id).first()
+    # Course.read() (pas db.get()) : applique le filtre de lecture du moteur de droits — un cours
+    # hors du domaine de l'utilisateur doit rester invisible (404), pas juste refuser l'écriture
+    # après avoir déjà révélé son existence/état via la sérialisation plus bas.
+    items = Course.read(db, domain={"id": course_id})
+    course = items[0] if items else None
     if not course:
         raise HTTPException(status_code=404, detail="Cours non trouvé")
     
-    if payload.timeslot_id is not None:
-        # 1. Conflit enseignant
-        if course.teacher_id:
-            teacher_conflict = db.query(Course).filter(
-                Course.id != course.id,
-                Course.teacher_id == course.teacher_id,
-                Course.timeslot_id == payload.timeslot_id
-            ).first()
-            if teacher_conflict:
-                raise HTTPException(status_code=409, detail="Conflit : L'enseignant est déjà occupé sur ce créneau")
+    vals = payload.model_dump(exclude_unset=True)
+    if vals:
+        try:
+            course.update(db, vals)
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         
-        # 2. Conflit salle
-        if payload.classroom_id:
-            classroom_conflict = db.query(Course).filter(
-                Course.id != course.id,
-                Course.classroom_id == payload.classroom_id,
-                Course.timeslot_id == payload.timeslot_id
-            ).first()
-            if classroom_conflict:
-                raise HTTPException(status_code=409, detail="Conflit : La salle est déjà occupée sur ce créneau")
+    modified_courses = [course] + list(course.children)
 
-        # 3. Conflit division
-        if course.division_id:
-            division_conflict = db.query(Course).filter(
-                Course.id != course.id,
-                Course.division_id == course.division_id,
-                Course.timeslot_id == payload.timeslot_id
-            ).first()
-            if division_conflict:
-                raise HTTPException(status_code=409, detail="Conflit : La division est déjà occupée sur ce créneau")
+    # sqla_to_dict (le sérialiseur du CRUD générique), et non une projection maison : App.vue
+    # REMPLACE l'objet cours du store par celui renvoyé ici (voir onUnassignCourse/onDropCourse/
+    # onTogglePinCourse), donc toute clé absente de cette réponse est perdue côté client alors
+    # qu'elle était présente au chargement initial (fetchAllGenericItems('courses')). L'ancienne
+    # projection omettait notamment subject_id — devenu la seule source de vérité pour la matière
+    # et la couleur (voir CourseCard.vue) —, d'où un cours qui perdait sa matière en revenant
+    # dans la liste des cours à placer. Une seule sérialisation partagée = plus de divergence
+    # possible à chaque nouveau champ du modèle.
+    serialized_courses = [sqla_to_dict(c) for c in modified_courses]
 
-    if payload.timeslot_id is not None:
-        course.timeslot_id = payload.timeslot_id
-    if payload.classroom_id is not None:
-        course.classroom_id = payload.classroom_id
-    if payload.is_pinned is not None:
-        course.is_pinned = payload.is_pinned
-        
-    db.commit()
-    return {"status": "success", "course": {
-        "id": course.id,
-        "subject": course.subject,
-        "teacher_id": course.teacher_id,
-        "division_id": course.division_id,
-        "timeslot_id": course.timeslot_id,
-        "classroom_id": course.classroom_id,
-        "is_pinned": course.is_pinned,
-    }}
+    return {"status": "success", "courses": serialized_courses}
 
+
+@router.post("/structures/simulate-change")
+def simulate_change(request_data: Dict[str, Any], db: Session = Depends(get_db)):
+    _require_course_access(db, "read")
+    action = request_data.get("action")
+    resource_type = request_data.get("resource_type")
+    resource_id = request_data.get("resource_id")
+
+    impacted = []
+
+    if action == "DELETE_RESOURCE" or action == "UPDATE_GROUP_PARTITION":
+        courses_query = select(Course)
+        if resource_type == "Teacher":
+            courses_query = courses_query.filter(Course.teachers.any(Teacher.id == resource_id))
+        elif resource_type == "NonTeachingStaff":
+            courses_query = courses_query.filter(Course.non_teaching_staffs.any(NonTeachingStaff.id == resource_id))
+        elif resource_type == "Classroom":
+            courses_query = courses_query.filter(Course.classroom_requirements.any(CourseClassroomRequirement.classroom_id == resource_id))
+        elif resource_type == "Division":
+            courses_query = courses_query.filter(Course.divisions.any(Division.id == resource_id))
+        elif resource_type == "Group":
+            courses_query = courses_query.filter(Course.groups.any(Group.id == resource_id))
+        else:
+            return {
+                "can_proceed": True,
+                "impacted_sessions_count": 0,
+                "impacted_sessions": []
+            }
+
+        # Filtre de lecture du moteur de droits (voir base.py::CRUDMixin._apply_access_read_filter)
+        # — cette requête n'exécute jamais Course.read(), donc aucune protection automatique.
+        courses_query = Course._apply_access_read_filter(db, courses_query)
+        courses = db.execute(courses_query).scalars().unique().all()
+        for c in courses:
+            if c.timeslot_id is not None:
+                ts = db.get(Timeslot, c.timeslot_id)
+                ts_str = ts.display_name if ts else "Créneau Inconnu"
+                
+                t_name = c.teachers[0].display_name if c.teachers else "Sans Prof"
+                d_name = c.divisions[0].name if c.divisions else "Sans Division"
+                
+                impacted.append({
+                    "session_id": c.id,
+                    "course_label": f"{c.subject_relation.short_name if c.subject_relation else 'Cours'} - {t_name} - {d_name}",
+                    "timeslot": ts_str,
+                    "reason": f"Modification ou suppression de la structure de {resource_type} associée"
+                })
+                
+    return {
+        "can_proceed": True,
+        "impacted_sessions_count": len(impacted),
+        "impacted_sessions": impacted
+    }
+
+
+@router.post("/structures/apply-change")
+def apply_change(request_data: Dict[str, Any], db: Session = Depends(get_db)):
+    _require_course_access(db, "write")
+    action = request_data.get("action")
+    resource_type = request_data.get("resource_type")
+    resource_id = request_data.get("resource_id")
+
+    deplaced_count = 0
+
+    courses_query = select(Course)
+    if resource_type == "Teacher":
+        courses_query = courses_query.filter(Course.teachers.any(Teacher.id == resource_id))
+    elif resource_type == "Classroom":
+        courses_query = courses_query.filter(Course.classroom_requirements.any(CourseClassroomRequirement.classroom_id == resource_id))
+    elif resource_type == "Division":
+        courses_query = courses_query.filter(Course.divisions.any(Division.id == resource_id))
+    elif resource_type == "Group":
+        courses_query = courses_query.filter(Course.groups.any(Group.id == resource_id))
+    else:
+        return {
+            "success": True,
+            "deplaced_sessions_count": 0,
+            "diagnostic_history_id": 42
+        }
+
+    # Filtre de lecture du moteur de droits — défense en profondeur : la mutation elle-même reste
+    # de toute façon protégée par c.update() (chaque cours, individuellement) ci-dessous.
+    courses_query = Course._apply_access_read_filter(db, courses_query)
+    courses = db.execute(courses_query).scalars().unique().all()
+    for c in courses:
+        if c.timeslot_id is not None:
+            c.update(db, {
+                "timeslot_id": None,
+                "classroom_requirement_ids": []
+            })
+            deplaced_count += 1
+            
+    db.flush()
+    
+    return {
+        "success": True,
+        "deplaced_sessions_count": deplaced_count,
+        "diagnostic_history_id": 42
+    }

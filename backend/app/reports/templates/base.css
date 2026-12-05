@@ -1,0 +1,78 @@
+/*
+Styles communs à TOUS les rapports (voir reports/base.py, architecture.md §22) — un rapport dont le
+besoin dépasse ceci (ex: la grille d'emploi du temps) a son propre fichier CSS, voir
+`ReportDef.extra_css` et templates/timetable.css. Le fragment @page du format papier, ainsi que la
+pagination (voir base.py::_page_chrome_css, dynamique car elle embarque l'heure d'impression), sont
+concaténés à la suite de ce fichier au moment du rendu.
+
+Tout est en CSS Paged Media natif : pagination, en-tête de tableau répété, veuves et orphelines.
+C'est ce que WeasyPrint sait faire et que wkhtmltopdf (donc Odoo) impose de contourner avec des
+fichiers HTML d'en-tête/pied séparés.
+*/
+body {
+    font-family: sans-serif;
+    font-size: 10pt;
+    color: #0f172a;
+    margin: 0;
+}
+
+/* Ne s'affiche jamais lui-même (aucun contenu, aucune boîte visible) — dépose seulement la valeur
+   COURANTE de l'établissement dans le flux pour l'en-tête courant `@top-left` (voir layout.html et
+   base.py::_page_chrome_css). `string-set` exige un élément réellement présent dans l'arbre de
+   rendu (pas de `display: none`, qui l'exclurait) ; un <div> vide sans bordure/remplissage ne
+   prend de toute façon aucune hauteur visible. */
+.page-school-marker {
+    string-set: resource-school attr(data-school);
+}
+
+h1 {
+    font-size: 15pt;
+    margin: 0 0 12pt 0;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+/* Répète la ligne d'en-tête en haut de CHAQUE page du tableau — un tableau qui déborde sur
+   plusieurs pages resterait sinon illisible à partir de la deuxième. */
+thead {
+    display: table-header-group;
+}
+
+th {
+    text-align: left;
+    font-size: 8.5pt;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #475569;
+    border-bottom: 1px solid #94a3b8;
+    padding: 4pt 6pt;
+}
+
+td {
+    padding: 4pt 6pt;
+    border-bottom: 1px solid #e2e8f0;
+}
+
+/* Jamais une ligne coupée en deux entre deux pages. */
+tr {
+    break-inside: avoid;
+}
+
+.numeric {
+    text-align: right;
+    white-space: nowrap;
+}
+
+.empty {
+    color: #64748b;
+    font-style: italic;
+}
+
+.report-total {
+    margin-top: 10pt;
+    font-size: 8.5pt;
+    color: #475569;
+}

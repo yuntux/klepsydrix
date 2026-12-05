@@ -1,0 +1,180 @@
+# Configuration générale d'une instance Klepsydrix.
+#
+# Copier ce fichier en `instance.yaml` (à la racine du dépôt, gitignoré — voir .gitignore) puis
+# l'adapter. Le chemin peut être surchargé via la variable d'environnement KLEPSYDRIX_CONFIG.
+#
+# Ce fichier est complété au fil des chantiers (voir specs/).
+
+database:
+  # sqlite | postgresql
+  backend: sqlite
+
+  # --- SQLite (backend: sqlite) ---
+  # Répertoire contenant les fichiers de base (*.db). Obligatoire si backend=sqlite.
+  directory: .
+
+  # --- PostgreSQL (backend: postgresql) ---
+  # host: /var/run/postgresql   # chemin de socket local (commence par "/"), ou une IP/nom d'hôte
+  # port: 5432
+  # user: klepsydrix
+  # password: ${env:PGPASSWORD}   # jamais en clair dans ce fichier en production
+  # database_prefix: klepsydrix_
+
+server:
+  # Origines autorisées à appeler l'API (CORS). ⚠️ "*" est REFUSÉ au démarrage (voir
+  # config.py::ServerConfig, architecture.md §24.A) : l'API étant montée avec allow_credentials
+  # (toute l'authentification est par cookie), Starlette renverrait dans ce cas l'ORIGINE APPELANTE
+  # au lieu de "*" — n'importe quel site pourrait alors lire l'API avec le cookie de session de
+  # l'utilisateur. Le schéma est obligatoire (le navigateur compare l'en-tête Origin tel quel).
+  # L'origine de l'application elle-même n'a pas à figurer ici : elle est reconnue d'office (voir
+  # core/csrf.py) — cette liste ne sert qu'aux origines TIERCES.
+  allowed_origins:
+    - http://localhost:3000
+    - http://127.0.0.1:3000
+
+  # Adresses/CIDR des reverse proxies de confiance (voir architecture.md §19.A/§20.C) — VIDE PAR
+  # DÉFAUT (aucun changement de comportement tant que non renseigné). À remplir dès qu'un reverse
+  # proxy externe (Caddy/nginx) est placé devant l'appli en prod pour terminer le HTTPS : sans ça,
+  # master_db_local_auth.ip_allowlist filtrerait sur l'IP DU PROXY, jamais celle du client réel —
+  # soit toujours refusé (IP publiques dans la liste), soit toujours accepté (IP du proxy dans la
+  # liste, ce qui annulerait la restriction pour tout le monde). Une entrée ici indique à l'appli de
+  # faire confiance à l'en-tête X-Forwarded-For envoyé par CE proxy précis (jamais par un client
+  # direct) pour retrouver l'IP réelle — suppose que le proxy écrase toujours cet en-tête lui-même
+  # plutôt que de transmettre une valeur reçue du client (comportement par défaut de Caddy/nginx
+  # correctement configurés).
+  # trusted_proxies:
+  #   - 127.0.0.1   # si le reverse proxy tourne sur la même machine que l'appli
+  #   - ::1
+
+  # URL absolue publique de CETTE instance (frontend) — nécessaire pour construire un lien cliquable
+  # dans un email de réinitialisation de mot de passe (voir §17.G) : une URL relative n'a aucun sens
+  # hors du navigateur. Dev : le frontend Vite local (valeur par défaut). Prod : le nom de domaine
+  # réel derrière le reverse proxy (§20.C), sans slash final.
+  public_base_url: http://localhost:3000
+
+  # Plafond de taille d'un corps de requête, en mégaoctets (voir core/upload_limits.py) —
+  # s'applique à TOUT envoi : photo d'enseignant, fichier STS-web (transmis en base64 dans le corps
+  # JSON), et tout endpoint futur. Refusé en 413 avant même que le corps soit lu.
+  max_upload_mb: 25
+  # Dérogation pour la restauration d'une base (console d'administration) : une sauvegarde
+  # d'établissement pèse légitimement des centaines de mégaoctets, contrairement à tout le reste.
+  # Compter ~33 % de plus que la taille du fichier (encodage base64).
+  max_restore_upload_mb: 500
+
+# Signe les cookies de session (instance ET Authlib/OIDC, voir architecture.md) — une valeur de
+# démonstration existe déjà par défaut dans le code pour le dev, mais DOIT être surchargée en
+# production : quiconque connaît cette clé peut forger une session pour n'importe quel utilisateur,
+# y compris celle du mot de passe maître. Ce n'est plus un simple avertissement : l'application
+# REFUSE DE DÉMARRER si la valeur de démonstration est encore en place alors que
+# server.public_base_url désigne autre chose qu'un hôte local (voir core/startup_checks.py).
+secret_key: ${env:KLEPSYDRIX_SECRET_KEY}
+
+# Fournisseurs d'identité de l'instance (pas par base — voir architecture.md, "Architecture Multi-
+# Base et Routage HTTP"). Le provider "local" est déjà actif par défaut dans le code même si cette
+# section est absente ; le déclarer ici permet de le désactiver (active: false) ou d'en changer le
+# libellé/logo.
+identity_providers:
+  - key: local
+    label: Compte local
+    protocol: local_password
+    active: true
+
+  # Fournisseur fédéré OIDC — paramètres FICTIFS (EduConnect n'est pas réellement joignable avec
+  # ces valeurs), présent pour documenter la forme attendue. Authlib ne récupère le document de
+  # découverte (server_metadata_url) qu'au moment réel d'une tentative de connexion : le laisser
+  # inactif (ou avec ces valeurs fictives) ne provoque aucun appel réseau au démarrage.
+  - key: educonnect
+    label: EduConnect
+    logo: https://educonnect.education.gouv.fr/idp-static/img/logo.png
+    active: false
+    protocol: oidc
+    params:
+      server_metadata_url: https://educonnect.education.gouv.fr/.well-known/openid-configuration
+      client_id: klepsydrix-fictif
+      client_secret: ${env:EDUCONNECT_CLIENT_SECRET}
+      scopes: [openid, profile, email]
+      claim_mapping:
+        sub: external_subject
+        given_name: first_name
+        family_name: last_name
+        email: email
+
+# Console d'administration d'instance (voir architecture.md §20) — super-admins nommés,
+# individuellement attribuables (identité vérifiée par un des identity_providers ci-dessus) :
+# accès à TOUTES les bases de l'instance (créer/dupliquer/sauvegarder/restaurer/supprimer). À
+# distinguer de l'appartenance au groupe "Admin" DANS une base précise, qui ne donne accès qu'à
+# cette seule base via la console (sauvegarder/restaurer/supprimer, ni créer ni dupliquer).
+super_admins: []
+# - provider_key: educonnect
+#   subject: 1234567890abcdef   # le "sub" OIDC exact de cette identité
+#
+# ⚠️ provider_key: "local" est REFUSÉ ici (erreur de config au démarrage) — voir architecture.md
+# §19.A : un admin d'une base quelconque pourrait sinon se créer lui-même un compte local avec le
+# même identifiant et usurper le statut super-admin sur toute l'instance. Seul un fournisseur OIDC
+# fédéré (son "sub", émis et contrôlé par le fournisseur externe) peut être une paire super_admins.
+
+# Authentification par mot de passe maître pour la console d'administration — voir architecture.md
+# §19.A. Nécessaire quand aucun fournisseur OIDC fédéré n'est encore actif — ce qui inclut le cas où
+# "local" est le seul provider de l'instance, structurellement incapable de fournir une paire
+# super_admins (voir ci-dessus) : sans le mot de passe maître, aucun super-admin ne pourrait alors
+# jamais s'authentifier au niveau instance. DÉSACTIVÉE PAR DÉFAUT — un secret PARTAGÉ (contrairement
+# aux paires nommées ci-dessus). Sur une instance SANS OIDC fédéré, c'est la voie normale et
+# permanente vers le statut super-admin, rien à redésactiver. Sur une instance AVEC un OIDC fédéré
+# actif (au moins une paire super_admins fonctionnelle), redésactiver reste recommandé — un second
+# point d'entrée permanent affaiblirait l'authentification fédérée déjà en place.
+master_db_local_auth:
+  enabled: false
+  # Hash Argon2id du mot de passe maître — JAMAIS en clair dans ce fichier. Générer avec :
+  #   python -c "from argon2 import PasswordHasher; print(PasswordHasher().hash('...'))"
+  password_hash: ${env:KLEPSYDRIX_MASTER_PASSWORD_HASH}
+  # Liste vide = aucune restriction d'IP. Sinon, adresses exactes ou blocs CIDR.
+  ip_allowlist: []
+  # - 10.0.0.0/8
+
+# Connexion SMTP sortante — voir architecture.md §17.G. Utilisée pour les emails de réinitialisation
+# de mot de passe (provider "local" uniquement) : demande self-service (/password-reset/request) et
+# admin désigné par email à la création d'une base (case "envoyer un lien de réinitialisation",
+# console d'administration). ABSENTE ou incomplète (host/user/password/from_address) = envoi
+# IMPOSSIBLE, erreur explicite au moment de l'envoi — jamais de repli silencieux.
+smtp:
+  host: smtp.example.com
+  port: 587   # 587 = STARTTLS (use_tls: true) ; 465 = SSL implicite (use_tls: false)
+  user: noreply@klepsydrix.example.com
+  password: ${env:SMTP_PASSWORD}   # jamais en clair dans ce fichier
+  from_address: noreply@klepsydrix.example.com
+  use_tls: true
+
+# Règles métier d'authentification transverses (pas propres à un fournisseur précis).
+auth:
+  # Durée de vie d'un lien de réinitialisation de mot de passe, en minutes.
+  password_reset_ttl_minutes: 60
+
+  # Durée maximale d'INACTIVITÉ (pas depuis la connexion) avant qu'une session instance
+  # (cookie klepsydrix_session, voir core/instance_session.py) expire et impose une reconnexion.
+  # Chaque requête authentifiée valide fait glisser cette fenêtre (le cookie est réémis avec un
+  # nouvel horodatage) — seule une période d'inactivité ininterrompue supérieure à cette valeur
+  # déclenche l'expiration. Défaut : 12 heures — ramené de 30 jours au lot sécurité (§24.C) : une
+  # session sans état serveur ne se révoque pas à distance (sauf changement de mot de passe, voir
+  # User.session_epoch), et une fenêtre d'un mois sur un poste partagé d'établissement était la plus
+  # grande exposition résiduelle de l'authentification.
+  session_idle_timeout_minutes: 720
+
+  # Limitation de débit applicative sur les points d'entrée d'authentification (connexion locale,
+  # mot de passe maître, demande de réinitialisation) — voir core/rate_limit.py. Nombre de
+  # tentatives RETENUES par fenêtre glissante et par clé (IP + identifiant visé) ; seuls les ÉCHECS
+  # comptent pour les connexions, de sorte qu'un utilisateur légitime ne s'auto-bloque jamais.
+  # ⚠️ Ce plancher ne REMPLACE pas fail2ban (deploy/fail2ban/), qui reste préférable et non
+  # optionnel en production : il agit plus tôt, au niveau réseau, et couvre toute la machine. Il
+  # garantit seulement qu'une instance où fail2ban n'est pas (ou mal) déployé n'est pas sans
+  # protection du tout — voir architecture.md §17.H pour l'historique de cette décision.
+  # 0 désactive complètement le mécanisme.
+  rate_limit_attempts: 10
+  rate_limit_window_minutes: 15
+
+  # Créer automatiquement un compte (sans aucun droit) pour une identité FÉDÉRÉE inconnue de la base
+  # qu'elle vient de désigner — voir core/database.py::current_db_user, architecture.md §24.C.
+  # FAUX par défaut : sur une instance qui héberge plusieurs établissements fédérés par le même
+  # fournisseur (OIDC académique), l'auto-création laisse n'importe quel porteur d'une identité
+  # valide faire apparaître une ligne `users` dans CHAQUE base, en changeant un simple en-tête HTTP.
+  # À passer à vrai sur une instance MONO-établissement fédérée, où c'est le comportement voulu.
+  auto_provision_users: false

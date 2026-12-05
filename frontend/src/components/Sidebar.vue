@@ -8,29 +8,21 @@
     </div>
 
     <div class="courses-list">
-      <div
+      <CourseCard
         v-for="course in unassignedCourses"
         :key="course.id"
-        class="course-card"
-        draggable="true"
-        @dragstart="onDragStart($event, course.id)"
-      >
-        <div class="course-subject">{{ course.subject }}</div>
-        <div class="course-meta">
-          <div class="meta-item">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 6a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0ZM4.501 20.118a7.5 7.5 0 0 1 14.998 0A17.933 17.933 0 0 1 12 21.75c-2.676 0-5.216-.584-7.499-1.632Z" />
-            </svg>
-            <span>{{ getTeacherName(course.teacher_id) }}</span>
-          </div>
-          <div class="meta-item">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M4.26 10.147a60.438 60.438 0 0 0-.491 6.347A48.62 48.62 0 0 1 12 20.904a48.62 48.62 0 0 1 8.232-4.41 60.46 60.46 0 0 0-.491-6.347m-15.482 0a50.57 50.57 0 0 0-2.658-.813A5.905 5.905 0 0 1 1.75 9.149a4.89 4.89 0 0 1 4.409-4.891c1.85-.14 3.719-.211 5.591-.211 1.872 0 3.74.072 5.592.211a4.89 4.89 0 0 1 4.409 4.892 5.905 5.905 0 0 1-1.096 1.028m-15.482 0a48.584 48.584 0 0 1 15.482 0m-15.482 0v2.93m15.482-2.93v2.93m-15.482 0a50.58 50.58 0 0 1 2.658-.814m12.824.814a50.58 50.58 0 0 0-2.658-.814m-9.966.814v2.644m9.966-2.644v2.644m-9.966 0a48.58 48.58 0 0 1 9.966 0" />
-            </svg>
-            <span>{{ getDivisionName(course.division_id) }}</span>
-          </div>
-        </div>
-      </div>
+        :course="course"
+        :isSelected="(selectedCourseIds || []).includes(course.id)"
+        :isPlaced="false"
+        :subjects="subjects"
+        :height="getSidebarCourseHeight(course)"
+        :teachersText="course.teacher_ids ? course.teacher_ids.map(id => getTeacherName(id)).join(', ') : ''"
+        :divisionsText="course.division_ids ? course.division_ids.map(id => getDivisionName(id)).join(', ') : ''"
+        :classroomsText="(dataStore.courseClassroomIdsMap[course.id] || []).map(id => getClassroomName(id)).join(', ')"
+        @dragstart="onDragStart"
+        @dragend="$emit('dragend')"
+        @click="(id, ev) => $emit('selectCourse', id, ev)"
+      />
 
       <div v-if="unassignedCourses.length === 0" style="text-align: center; color: var(--text-muted); margin-top: 40px; font-size: 14px;">
         Tous les cours ont été planifiés ! 🎉
@@ -41,30 +33,62 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { Course, Teacher, Division } from '../types';
+import { Course, Teacher, Division, Classroom } from '../types';
+import CourseCard from './CourseCard.vue';
+import { useTimeslotGrid } from '../composables/useTimeslotGrid';
+import { useDataStore } from '../stores/data';
+
+const dataStore = useDataStore();
 
 const props = defineProps<{
   courses: Course[];
   teachers: Teacher[];
   divisions: Division[];
+  classrooms?: Classroom[];
+  subjects?: any[];
+  selectedCourseIds?: number[];
+  currentStandardDuration?: number;
+}>();
+
+function getSidebarCourseHeight(course: Course) {
+  const duration = course.duration_minutes || 30;
+  // La hauteur s'ajuste de façon 100% dynamique grâce à la variable CSS mise à jour par la grille
+  return `calc(${duration} * (var(--grid-cell-height, 75px) / 60) - 8px)`; 
+}
+
+const emit = defineEmits<{
+  (e: 'selectCourse', courseId: number, event: MouseEvent): void;
+  (e: 'dragstart', event: DragEvent, courseId: number): void;
+  (e: 'dragend'): void;
 }>();
 
 const unassignedCourses = computed(() => {
-  return props.courses.filter(c => c.timeslot_id === null);
+  return props.courses.filter(c => c.timeslot_id === null && !c.parent_id);
 });
 
+function formatDuration(minutes: number) {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  const mStr = String(m).padStart(2, '0');
+  return `${h}h${mStr}`;
+}
+
+import { getTeacherName as _getTeacherName, getDivisionName as _getDivisionName, getClassroomName as _getClassroomName, onCourseDragStart } from '../utils/resourceFormatters';
+
 function getTeacherName(id: number) {
-  return props.teachers.find(t => t.id === id)?.name || 'Enseignant inconnu';
+  return _getTeacherName(props.teachers, id);
 }
 
 function getDivisionName(id: number) {
-  return props.divisions.find(d => d.id === id)?.name || 'Classe inconnue';
+  return _getDivisionName(props.divisions, id);
+}
+
+function getClassroomName(id: number | null) {
+  return _getClassroomName(props.classrooms, id);
 }
 
 function onDragStart(event: DragEvent, courseId: number) {
-  if (event.dataTransfer) {
-    event.dataTransfer.setData('text/plain', courseId.toString());
-    event.dataTransfer.effectAllowed = 'move';
-  }
+  onCourseDragStart(event, courseId);
+  emit('dragstart', event, courseId);
 }
 </script>

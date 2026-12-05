@@ -151,6 +151,10 @@ activemq-data/
 .env
 .envrc
 .venv
+
+# Configuration d'instance Klepsydrix (peut porter des secrets : mots de passe SMTP/BDD, clients
+# OIDC...) — voir instance.example.yaml pour le gabarit documenté et versionné.
+instance.yaml
 env/
 venv/
 ENV/
@@ -224,11 +228,20 @@ build/
 *.log
 .eslintcache
 
+# Playwright (voir architecture.md, lot 6 "Tests end-to-end frontend")
+frontend/test-results/
+frontend/playwright-report/
+frontend/blob-report/
+frontend/playwright/.cache/
+
 # Local databases
 *.db
 *.db-journal
 *.sqlite
-!timetable.db
+# timetable.db n'est PLUS versionnée (l'exception `!timetable.db` a été retirée) : c'est une base
+# de démonstration, mais elle contient des empreintes de mots de passe et sert de modèle mental à
+# qui déploie. Elle se régénère en une commande, c'est le chemin qui fait autorité :
+#   backend/.venv/bin/python -m backend.app.core.init_demo
 
 # Agents files
 .agents/workflow_cm_diff.patch
