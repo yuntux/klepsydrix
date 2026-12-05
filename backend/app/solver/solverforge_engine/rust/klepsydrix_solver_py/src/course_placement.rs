@@ -31,7 +31,7 @@ use solverforge::analyze;
 #[pyfunction]
 fn score_course_placement(
     timeslots: Vec<(usize, i64, i64, i64, Option<i64>, Option<i64>)>,
-    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Vec<usize>, bool, Option<usize>)>,
+    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Vec<usize>, Vec<usize>, bool, Option<usize>)>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots
         .into_iter()
@@ -46,7 +46,7 @@ fn score_course_placement(
         .collect();
     let courses = courses
         .into_iter()
-        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, non_teaching_staff_ids, forbid_break_overlap, timeslot_idx)| Course {
+        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, non_teaching_staff_ids, division_ids, forbid_break_overlap, timeslot_idx)| Course {
             id,
             parent_id,
             duration_minutes,
@@ -54,6 +54,7 @@ fn score_course_placement(
             week_type,
             teacher_ids,
             non_teaching_staff_ids,
+            division_ids,
             forbid_break_overlap,
             timeslot_idx,
         })

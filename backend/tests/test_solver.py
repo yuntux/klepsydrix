@@ -2342,9 +2342,9 @@ def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440
     return (index, day_of_week, minutes_from_midnight, absolute_end_of_day, morning_break_minutes, afternoon_break_minutes)
 
 
-def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), forbid_break_overlap=False):
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), forbid_break_overlap=False):
     """Construit un tuple Course pour `klepsydrix_solver_py.score_course_placement`."""
-    return (id, parent_id, duration_minutes, period_mask, week_type, list(teacher_ids), list(non_teaching_staff_ids), forbid_break_overlap, timeslot_idx)
+    return (id, parent_id, duration_minutes, period_mask, week_type, list(teacher_ids), list(non_teaching_staff_ids), list(division_ids), forbid_break_overlap, timeslot_idx)
 
 
 def test_teacher_conflict_matches_rust_port(db_session: Session):
@@ -2480,6 +2480,58 @@ def test_non_teaching_staff_conflict_matches_rust_port(db_session: Session):
         ],
     )
     assert breakdown_no_conflict.get("Non-teaching staff conflict", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_conflict_matches_rust_port(db_session: Session):
+    """Même stratégie que `test_teacher_conflict_matches_rust_port` — `division_conflict` est une
+    copie structurelle de `teacher_conflict` (champ partagé : classes plutôt que professeur)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_DC1", "name": "Div DC1", "student_count": 25, "color": "#CCCCCC", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+
+    other_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "division_ids": [division.id], "timeslot_id": ts1.id,
+    })
+    target_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "division_ids": [division.id],
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons = {r["name"]: r for r in heatmap[str(ts1.id)]["reasons"]}
+    assert "Division conflict" in reasons
+    python_hard = reasons["Division conflict"]["impact_hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, duration_minutes=30, division_ids=[division.id]),
+            _rust_course(target_course.id, 0, duration_minutes=30, division_ids=[division.id]),
+        ],
+    )
+    assert breakdown.get("Division conflict", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : jours différents, même classe — aucun conflit.
+    ts2 = Timeslot.create(db_session, {"day_of_week": 2, "minutes_from_midnight": 480})
+    heatmap_no_conflict = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons_no_conflict = {r["name"]: r for r in heatmap_no_conflict[str(ts2.id)]["reasons"]}
+    assert "Division conflict" not in reasons_no_conflict
+
+    _, _, breakdown_no_conflict = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [
+            _rust_course(other_course.id, 0, duration_minutes=30, division_ids=[division.id]),
+            _rust_course(target_course.id, 1, duration_minutes=30, division_ids=[division.id]),
+        ],
+    )
+    assert breakdown_no_conflict.get("Division conflict", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

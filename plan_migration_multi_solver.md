@@ -906,8 +906,13 @@ Python) — nécessaire dès que plusieurs contraintes sont actives simultanéme
 bruts masquerait les interférences (un cours non placé pour tester `teacher_conflict` est aussi vu
 par `penalize_unassigned_course`).
 
-Reste donc, pour COURSE_PLACEMENT : ~57 contraintes réelles (division_conflict et group_link_conflict
-suivent le même motif pair-join déjà établi ; les contraintes `teacher_max_*`/`division_max_*`
+**`division_conflict` portée** (copie structurelle exacte de `teacher_conflict`/
+`non_teaching_staff_conflict`, nouveau champ `Course::division_ids`) — vérifiée par
+`test_division_conflict_matches_rust_port`, suite verte (995 tests).
+
+Reste donc, pour COURSE_PLACEMENT : ~56 contraintes réelles (`group_link_conflict`
+suit un motif proche mais à 3 entités, `PlanningClassPartLink` compris, pas encore porté) ; les
+contraintes `teacher_max_*`/`division_max_*`
 groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/
 nurses/shift.rs` — ce qui demandera un nouveau motif ; les contraintes `course_to_course_*`/
 `subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore

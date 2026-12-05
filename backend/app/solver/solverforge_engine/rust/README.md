@@ -46,19 +46,19 @@ PYO3_PYTHON=../../../../.venv/bin/python cargo check --workspace
   Vérifiées par paramétrisation des 5 tests existants de `test_solver.py` (`[python]`/`[rust]`),
   jamais par un nouveau test Rust.
 - ✅ `course_placement::{penalize_unassigned_course, teacher_conflict, non_teaching_staff_conflict,
-  course_day_overflow, course_break_overlap}` — 5 contraintes RÉELLES portées, écrites avec le DSL
-  `ConstraintFactory` du vrai crate `solverforge`. `Timeslot` est un vrai `#[problem_fact]` séparé
-  référencé par `Course::timeslot_idx` (comme la vraie `PlanningCourse.timeslot` côté Python) —
-  résolu via jointure (`equal_bi` pour le premier `.join()` d'une chaîne, `equal_on`/`Pair` au-delà,
-  voir le docstring de `domain.rs`/`constraints.rs`). Vérifiées par
-  `klepsydrix_solver_py.score_course_placement` (toutes les contraintes actives, score PAR
-  CONTRAINTE) comparé à `calculate_course_heatmap`/`explain_timetable_score` côté Python
-  (`test_*_matches_rust_port` de `test_solver.py`).
+  division_conflict, course_day_overflow, course_break_overlap}` — 6 contraintes RÉELLES portées,
+  écrites avec le DSL `ConstraintFactory` du vrai crate `solverforge`. `Timeslot` est un vrai
+  `#[problem_fact]` séparé référencé par `Course::timeslot_idx` (comme la vraie
+  `PlanningCourse.timeslot` côté Python) — résolu via jointure (`equal_bi` pour le premier
+  `.join()` d'une chaîne, `equal_on`/`Pair` au-delà, voir le docstring de `domain.rs`/
+  `constraints.rs`). Vérifiées par `klepsydrix_solver_py.score_course_placement` (toutes les
+  contraintes actives, score PAR CONTRAINTE) comparé à `calculate_course_heatmap`/
+  `explain_timetable_score` côté Python (`test_*_matches_rust_port` de `test_solver.py`).
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
   total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
-  d'une version antérieure de ce fichier était fausse), ~57 restantes. `division_conflict`/
-  `group_link_conflict` suivent des motifs déjà établis (pair-join, resp. un 3ᵉ join sur
-  `PlanningClassPartLink`) ; les contraintes `teacher_max_*`/`division_max_*` (groupement par
+  d'une version antérieure de ce fichier était fausse), ~56 restantes. `group_link_conflict` suit
+  un motif proche (pair-join) mais à 3 entités, `PlanningClassPartLink` compris — pas encore
+  porté ; les contraintes `teacher_max_*`/`division_max_*` (groupement par
   demi-journée) demanderont le motif `IndexedPresence`/`group_by` (voir `tests/readme_examples/
   nurses/shift.rs` du crate) ; les contraintes `course_to_course_*`/`subject_*` dépendent de
   `PlanningCourseToCourseConstraint`/logique chronologique, pas encore abordées.

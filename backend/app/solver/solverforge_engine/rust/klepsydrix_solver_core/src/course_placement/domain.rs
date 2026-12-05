@@ -45,6 +45,7 @@ pub struct Course {
     pub week_type: String,
     pub teacher_ids: Vec<usize>,
     pub non_teaching_staff_ids: Vec<usize>,
+    pub division_ids: Vec<usize>,
     pub forbid_break_overlap: bool,
 
     #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]

@@ -72,6 +72,12 @@ fn check_non_teaching_staff_overlap(c1_staff_ids: &[usize], c2_staff_ids: &[usiz
     c1_staff_ids.iter().any(|s1| c2_staff_ids.contains(s1))
 }
 
+/// Miroir exact de `constraints.py::_check_division_overlap` — même remarque que
+/// `check_non_teaching_staff_overlap` ci-dessus (duplication délibérée, fidèle à l'original).
+fn check_division_overlap(c1_division_ids: &[usize], c2_division_ids: &[usize]) -> bool {
+    c1_division_ids.iter().any(|d1| c2_division_ids.contains(d1))
+}
+
 /// Miroir de `constraints.py::_course_overlaps_break_boundary` — signature scalaire (mêmes
 /// raisons que `hierarchy_overlap`/`courses_overlap_in_time` ci-dessus) ; le `course.timeslot is
 /// None` du Python est géré structurellement par la jointure contre `Schedule::timeslots()` (voir
@@ -212,6 +218,50 @@ pub fn non_teaching_staff_conflict() -> impl IncrementalConstraint<Schedule, Har
         .named("Non-teaching staff conflict")
 }
 
+/// Miroir de `constraints.py::division_conflict` — copie structurelle exacte de
+/// `teacher_conflict`/`non_teaching_staff_conflict` ci-dessus, dernier filtre seul changé
+/// (`check_division_overlap`), nouveau champ `Course::division_ids`.
+pub fn division_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |left: &Course, right: &Course| left.id < right.id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
+            left_ts.day_of_week == right_ts.day_of_week
+                && weeks_overlap(&left.week_type, &right.week_type)
+                && periods_overlap(left.period_mask, right.period_mask)
+                && hierarchy_overlap(
+                    left.id as i64, left.parent_id.map(|p| p as i64),
+                    right.id as i64, right.parent_id.map(|p| p as i64),
+                )
+                && courses_overlap_in_time(
+                    Some(left_ts.minutes_from_midnight), left.duration_minutes,
+                    Some(right_ts.minutes_from_midnight), right.duration_minutes,
+                )
+                && check_division_overlap(&left.division_ids, &right.division_ids)
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Division conflict")
+}
+
 /// Miroir de `constraints.py::course_day_overflow` — jointure unique Course→Timeslot (premier
 /// `.join()` d'une chaîne, donc closure de prédicat brute possible via `equal_bi`, pas besoin de
 /// `equal_on`/`Pair` ici). Le `course.timeslot is not None` du Python est géré structurellement
@@ -273,6 +323,7 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         penalize_unassigned_course(),
         teacher_conflict(),
         non_teaching_staff_conflict(),
+        division_conflict(),
         course_day_overflow(),
         course_break_overlap(),
     )
