@@ -2,13 +2,13 @@ import sys
 import os
 import time
 
-sys.path.append(os.path.join(os.path.dirname(__file__), '../../'))
+sys.path.append(os.path.join(os.path.dirname(__file__), '../../../../'))
 from backend.app.core.database import SessionLocal
-from backend.app.solver.solver import _build_planning_problem, _get_solver_factory
+from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem, _get_solver_factory
 from timefold.solver._timefold_java_interop import get_class
 
 db = SessionLocal()
-problem = _build_planning_problem(db)
+problem = _build_course_placement_problem(db)
 solver_factory = _get_solver_factory()
 
 # Accès au factory interne Java

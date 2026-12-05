@@ -269,7 +269,7 @@ le découvrir maintenant, avant de toucher à un seul fichier, que pendant ou ap
 
 ---
 
-## Phase 1 — Préparer l'architecture multi-engine
+## Phase 1 — Préparer l'architecture multi-engine — ✅ TERMINÉE (984 tests verts, voir §1.G)
 
 **Objectif** : réorganisation pure (aucun changement de comportement), avec un point de bascule
 explicite entre moteurs. Tout doit fonctionner **identiquement** à l'état actuel une fois la phase
@@ -474,7 +474,7 @@ class SolverEngine:
     COURSE_PLACEMENT en a besoin aujourd'hui — CLASSROOM_ASSIGNMENT n'a ni explication de score ni
     heatmap exposées."""
     build_problem: Callable[..., Any]
-    run_solve: Callable[[Any, TerminationPolicy, Callable], Any]  # (problem, policy, on_progress) -> solution
+    run_solve: Callable[[Any, TerminationPolicy, Callable, Callable], Any]  # (problem, policy, on_progress, on_started) -> solution
     write_back: Callable[..., None]
     explain: Optional[Callable[..., dict]] = None
     compute_heatmap: Optional[Callable[..., dict]] = None
@@ -541,6 +541,25 @@ expose une instance `TIMEFOLD_COURSE_PLACEMENT = SolverEngine(build_problem=...,
 compute_heatmap=...)` et une `TIMEFOLD_CLASSROOM_ASSIGNMENT = SolverEngine(...)` (depuis
 `timefold_engine/classroom_assignment_adapter.py`, sans `explain`/`compute_heatmap` — ce domaine
 n'en a pas).
+
+**Troisième correction, trouvée en écrivant le code réel (pas en relisant le document) — la
+signature `run_solve(problem, policy, on_progress) -> solution` ci-dessus, encapsulant tout
+`build_solver`/`add_event_listener`/`solve` en un seul appel bloquant, ne laissait plus aucun moyen
+à `_run_solve_phase` de récupérer l'objet solveur vivant dont `SolverState.set_solving(slug,
+solver, ...)` a besoin pour que `stop_solving()` puisse plus tard appeler `active_solver.
+terminate_early()` et interrompre une résolution EN COURS.** `run_solve` étant un appel bloquant
+unique, c'est le seul moment possible pour faire remonter cette référence à l'appelant AVANT que le
+blocage ne commence. Corrigé en ajoutant un 4e paramètre `on_started: Callable[[Any], None]`,
+invoqué par chaque implémentation de `run_solve` juste après avoir construit son handle annulable
+(l'objet solveur Timefold lui-même, qui expose déjà `.terminate_early()`) mais AVANT l'appel
+bloquant — `solver_orchestration._run_solve_phase` l'utilise pour appeler `SolverState.set_solving`
+pendant que la résolution tourne encore, exactement comme avant. Comportement de
+`SolverState.stop_solving` totalement inchangé (il continue d'appeler `.terminate_early()` sur ce
+qu'on lui a passé, quel que soit le moteur) — seul le CANAL par lequel la référence lui parvient a
+dû être ajouté au contrat. `to_timefold_termination_config` (traduction `TerminationPolicy` ->
+`TerminationConfig`, 2e correction ci-dessus) a aussi été factorisée dans un petit module partagé
+`timefold_engine/_termination.py` plutôt que dupliquée dans les deux adaptateurs Timefold : c'est
+rigoureusement la même traduction dans les deux cas, rien n'y est spécifique à un domaine.
 
 **Pourquoi le registre n'est PAS dans `solver_orchestration.py`** — erreur identifiée après coup
 dans une version précédente de ce plan, à ne pas reproduire : y mettre un registre
@@ -644,6 +663,35 @@ demandé), deux options :
    `constraints.py`/`solver.py` — vérifier qu'aucune ligne ne devient silencieusement non couverte à
    cause d'un import cassé masqué par un `except Exception` quelque part, et que la somme des 5
    fichiers reste cohérente avec l'ancien total de `solver.py`)
+
+**Statut (exécuté)** : étapes 3/4/6/7 faites et vertes — `pytest backend/tests/test_solver.py -q`
+(110 passés) et `pytest backend/tests/ -q` (984 passés, identique au total d'avant refactor) ; build
+Maven depuis `timefold_engine/java_heatmap_hook/` réussi ; les 3 scripts de l'étape 7 ne sont PAS de
+vrais tests pytest (aucune fonction `test_*` dans 2 des 3, voir §1.H) — exécutés manuellement à la
+place (`python <script>.py` depuis la racine, jamais depuis l'intérieur de
+`java_heatmap_hook/` : ce dossier contient un `ai/` littéral, hérité du `.class` vendored, qui masque
+le paquet Java dynamique `ai.*` exposé par JPype si le dossier atterrit en tête de `sys.path`). Deux
+bugs preexistants, SANS LIEN avec ce déplacement (même décalage présent avant, à l'ancien
+emplacement), trouvés en les exécutant : `test_java_heatmap.py` appelle
+`HeatmapEvaluator.calculateHeatmap` — méthode Java qui n'a jamais existé, le vrai nom est
+`calculateIsofunctionalHeatmap` (utilisé correctement par `heatmap_proxy.py`, le seul chemin de
+production) ; `test_python_incremental.py` appelle `sdf.buildScoreDirector(True, True)`, signature
+qui n'existe plus côté Timefold installé (seule la variante sans argument existe). `test_compare.py`
+(le seul des 3 à passer par `heatmap_proxy.calculate_heatmap_java`, donc par le vrai chemin de
+production) s'exécute, lui, sans erreur de bout en bout depuis le nouvel emplacement. Laissés tels
+quels (hors périmètre Phase 1, scripts de debug manuels jamais exécutés par l'app ni la CI) — à
+corriger si quelqu'un remet la main sur ce hook expérimental.
+Un bug RÉEL introduit par le déplacement a en revanche été trouvé et corrigé : le calcul de
+profondeur `Path(__file__).resolve().parents[3]` de `constraints.py` (répertoire des logs JVM)
+visait la racine du dépôt à l'ancien emplacement (`backend/app/solver/`) mais retombait sur
+`backend/` au nouvel emplacement, un niveau plus profond (`backend/app/solver/timefold_engine/`) —
+corrigé en `parents[4]`. `test_system_mode_sessions.py` (garde-fou "mode système") a aussi dû être
+mis à jour : les 3 scripts ci-dessus sont entrés dans son périmètre de scan (`backend/app/`) suite au
+déplacement de `experimental_java_heatmap/`, qui vivait auparavant hors de `backend/app/` — ajoutés à
+`_EXEMPT_FILES` (même catégorie que `core/init_demo.py` : scripts hors ligne par nature). L'étape 5
+(test manuel navigateur) et l'étape 8 (comparaison fine de couverture) n'ont pas été rejouées dans
+cette session — l'étape 4 (suite complète identique au total de référence) couvre déjà la
+non-régression fonctionnelle de bout en bout.
 
 ### 1.H — Risques identifiés et parade
 

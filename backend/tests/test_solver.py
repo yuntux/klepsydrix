@@ -15,7 +15,7 @@ from backend.app.models.student import Student
 from backend.app.models.preference import ResourcePreference
 from backend.app.models.period import Period
 from backend.app.models.constraint import CourseToCourseConstraint, SubjectToSubjectConstraint, ResourceConstraint
-from backend.app.solver.room_solver import solve_classroom_assignment
+from backend.app.solver.timefold_engine.classroom_assignment_adapter import solve_classroom_assignment
 from backend.tests.db_test_utils import make_test_engine
 
 test_engine = make_test_engine()
@@ -26,7 +26,8 @@ def _solve_course_placement(db, school_id=None):
     """
     Résout le domaine COURSE_PLACEMENT (timeslot/week_type — jamais la salle, voir plan salles
     §2/§4) pour ce fichier de tests. Reprend directement les briques de production réutilisées par
-    l'orchestration réelle (solver.py::_run_solve_phase, appelé par start_course_placement_async) —
+    l'orchestration réelle (solver_orchestration.py::_run_solve_phase, appelé par
+    start_course_placement_async) —
     construction du problème, solve avec les mêmes limites de temps que le legacy /solve
     (settings.SOLVER_TIME_LIMIT_SECONDS/SOLVER_UNIMPROVED_TIME_LIMIT_SECONDS), puis write-back —
     sans la couche SolverState/mode exclusif/pipeline (inutile pour un appel séquentiel direct en
@@ -34,7 +35,7 @@ def _solve_course_placement(db, school_id=None):
     """
     from timefold.solver.config import SolverConfigOverride, TerminationConfig, Duration
     from backend.app.core.config import settings
-    from backend.app.solver.solver import (
+    from backend.app.solver.timefold_engine.course_placement_adapter import (
         _build_course_placement_problem, _get_solver_factory, _write_back_course_placement,
     )
     problem = _build_course_placement_problem(db, school_id)
@@ -330,8 +331,8 @@ def test_solver_prevents_day_overflow(db_session: Session):
     db_session.commit()
 
     # Appel de la fonction de construction du problème de planification
-    from backend.app.solver.solver import _build_course_placement_problem
-    from backend.app.solver.constraints import define_constraints, PlanningCourse, course_day_overflow
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.constraints import define_constraints, PlanningCourse, course_day_overflow
     import timefold.solver.score as score
 
     problem = _build_course_placement_problem(db_session, school.id)
@@ -401,8 +402,8 @@ def test_course_overlaps_break_boundary_predicate(db_session: Session):
     """
     from backend.app.models.grid_day_settings import GridDaySettings
     from backend.app.models.system_setting import SystemSetting
-    from backend.app.solver.solver import _build_course_placement_problem
-    from backend.app.solver.constraints import _course_overlaps_break_boundary
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.constraints import _course_overlaps_break_boundary
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -475,7 +476,7 @@ def test_course_preference_deleted_on_course_cascade(db_session: Session):
 
 
 def test_solver_respects_course_preferences(db_session: Session):
-    from backend.app.solver.constraints import _is_preference_violated, PlanningPreference
+    from backend.app.solver.timefold_engine.constraints import _is_preference_violated, PlanningPreference
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -499,7 +500,7 @@ def test_solver_respects_course_preferences(db_session: Session):
     db_session.commit()
 
     # Simuler les objets du solveur PlanningCourse et PlanningPreference
-    from backend.app.solver.constraints import PlanningCourse, PlanningTimeslot
+    from backend.app.solver.timefold_engine.constraints import PlanningCourse, PlanningTimeslot
 
     p_course = PlanningCourse(
         id=course.id,
@@ -542,7 +543,7 @@ def test_solver_respects_course_preferences(db_session: Session):
 # =====================================================================================
 
 def test_course_heatmap_with_indisponibility(db_session: Session):
-    from backend.app.solver.solver import calculate_course_heatmap
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -606,7 +607,7 @@ def test_course_heatmap_detects_conflicts_for_course_and_others(db_session: Sess
     aujourd'hui par un cours dont timeslot vaut encore None (cas normal, cours pas encore placé),
     pour le cours cible ET pour un autre cours déjà placé partageant une ressource.
     """
-    from backend.app.solver.solver import calculate_course_heatmap
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -1100,7 +1101,7 @@ def test_course_to_course_constraint_validations(db_session: Session):
         ctc.update(db_session, {"scope": CourseToCourseConstraintScope.DAY})
 
 def test_share_reference_period(db_session: Session):
-    from backend.app.solver.constraints import _share_reference_period, PlanningCourse, PlanningTimeslot
+    from backend.app.solver.timefold_engine.constraints import _share_reference_period, PlanningCourse, PlanningTimeslot
 
     # Création des timeslots de test
     noon_boundary_minutes = Timeslot.get_noon_boundary_minutes(db_session)
@@ -1568,7 +1569,7 @@ def test_build_course_placement_problem_gives_ab_range_to_simple_q_course(db_ses
     valeur de départ None (voir le spike de pré-semage, attribution_week_type_auto.md Échange 19 :
     laisser "Q" comme valeur de départ — hors du range {A,B} — bloquerait le solveur dessus).
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -1593,7 +1594,7 @@ def test_build_course_placement_problem_gives_free_range_to_resolved_ab_course(d
     Sa valeur de départ reste sa valeur actuelle (point de départ naturel pour la recherche),
     PAS None — seul un cours né Q démarre à None.
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -1614,7 +1615,7 @@ def test_build_course_placement_problem_gives_singleton_range_to_w_course(db_ses
     week_type : range singleton ["W"], jamais de choix — spec.md interdit explicitement à un
     cours W de basculer vers A/B.
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -1638,7 +1639,7 @@ def test_build_course_placement_problem_gives_free_range_to_composed_parent_with
     Le solveur ne construit toujours une PlanningCourse QUE pour le cours de premier niveau —
     les enfants n'apparaissent jamais comme entités indépendantes.
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -1666,7 +1667,7 @@ def test_build_course_placement_problem_gives_free_range_to_composed_parent_with
     un parent uniformément Q : la résolution du groupe entier (y compris l'enfant déjà résolu)
     reste possible, voir les tests d'intégration de cascade.
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -1692,7 +1693,7 @@ def test_build_course_placement_problem_gives_singleton_range_to_composed_parent
     Un cours composé avec un vrai conflit A/B (un enfant A ET un enfant B déjà tous deux
     présents) remonte en W et reste hors de portée du solveur : range singleton ["W"].
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -2029,7 +2030,7 @@ def test_heatmap_ignores_foreign_school_course(db_session: Session):
     Le cas concrètement rapporté : calculate_course_heatmap(db, course_id, school_id) échouait
     silencieusement (exception Java avalée) dès qu'une autre école avait un cours placé.
     """
-    from backend.app.solver.solver import calculate_course_heatmap
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -2058,7 +2059,7 @@ def test_calculate_heatmap_java_propagates_errors_instead_of_swallowing_them(db_
     calculate_course_heatmap sous la forme {"error": ...}, exploitable par l'appelant.
     """
     import _jpyinterpreter
-    from backend.app.solver.solver import calculate_course_heatmap
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -2091,7 +2092,7 @@ def test_solver_force_pins_unplaced_foreign_school_course(db_session: Session):
     forçage du solveur), week_type doit recevoir une valeur légale (A ou B, membre de son propre
     range) plutôt que None pour rester épinglable sans planter.
     """
-    from backend.app.solver.solver import _build_course_placement_problem
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -2117,7 +2118,7 @@ def test_get_solver_factory_is_cached_across_calls(db_session: Session):
     traduire le bytecode de constraints.py/PlanningCourse qu'une seule fois par process : appels
     répétés doivent retourner EXACTEMENT le même objet, pas une nouvelle traduction à chaque fois.
     """
-    from backend.app.solver.solver import _get_solver_factory
+    from backend.app.solver.timefold_engine.course_placement_adapter import _get_solver_factory
 
     factory1 = _get_solver_factory()
     factory2 = _get_solver_factory()
@@ -2140,7 +2141,7 @@ def test_solver_time_limit_stays_dynamic_despite_cached_factory(db_session: Sess
     """
     import time
     from backend.app.core.config import settings
-    from backend.app.solver.solver import _get_solver_factory
+    from backend.app.solver.timefold_engine.course_placement_adapter import _get_solver_factory
 
     _get_solver_factory()  # garantit que le factory est déjà construit/caché avant ce test
 
@@ -2200,7 +2201,7 @@ def test_solver_time_limit_stays_dynamic_despite_cached_factory(db_session: Sess
 # =====================================================================================
 
 def test_weeks_overlap_matrix():
-    from backend.app.solver.constraints import weeks_overlap
+    from backend.app.solver.timefold_engine.constraints import weeks_overlap
     assert weeks_overlap("W", "A") is True   # W chevauche tout
     assert weeks_overlap("A", "W") is True   # symétrique
     assert weeks_overlap("W", "W") is True
@@ -2211,7 +2212,7 @@ def test_weeks_overlap_matrix():
 
 
 def test_periods_overlap_matrix():
-    from backend.app.solver.constraints import periods_overlap
+    from backend.app.solver.timefold_engine.constraints import periods_overlap
     assert periods_overlap(0, 0) is True          # aucune période précisée des deux côtés = chevauche tout
     assert periods_overlap(0, 0b101) is True       # masque à 0 = "toutes les périodes", côté gauche
     assert periods_overlap(0b101, 0) is True       # symétrique
@@ -2225,7 +2226,7 @@ def test_hierarchy_overlap_matrix():
     COURSE_PLACEMENT (voir le commentaire de section ci-dessus) — un futur appelant qui
     construirait des PlanningCourse avec parent_id renseigné doit pouvoir compter sur cette
     sémantique."""
-    from backend.app.solver.constraints import hierarchy_overlap, PlanningCourse
+    from backend.app.solver.timefold_engine.constraints import hierarchy_overlap, PlanningCourse
     parent = PlanningCourse(id=1, duration_minutes=30)
     child1 = PlanningCourse(id=2, duration_minutes=30, parent_id=1)
     child2 = PlanningCourse(id=3, duration_minutes=30, parent_id=1)
@@ -2240,7 +2241,7 @@ def test_hierarchy_overlap_matrix():
 
 
 def test_courses_overlap_in_time_matrix():
-    from backend.app.solver.constraints import _courses_overlap_in_time, PlanningCourse, PlanningTimeslot
+    from backend.app.solver.timefold_engine.constraints import _courses_overlap_in_time, PlanningCourse, PlanningTimeslot
     ts1 = PlanningTimeslot(id=1, day_of_week=1, minutes_from_midnight=480, absolute_end_of_day=1080, noon_boundary_minutes=720)
     ts_overlap = PlanningTimeslot(id=2, day_of_week=1, minutes_from_midnight=510, absolute_end_of_day=1080, noon_boundary_minutes=720)   # 510-570 chevauche 480-540
     ts_contiguous = PlanningTimeslot(id=3, day_of_week=1, minutes_from_midnight=540, absolute_end_of_day=1080, noon_boundary_minutes=720)  # 540-600, juste après la fin de ts1 (borne stricte)
@@ -2259,7 +2260,7 @@ def test_rooms_overlap_matrix():
     """Pendant de test_courses_overlap_in_time_matrix pour room_constraints.py::_rooms_overlap —
     même style de test (chaque dimension isolée), mais fonction à arguments scalaires (pas
     d'objets PlanningCourse/PlanningTimeslot dans ce domaine, voir sa docstring)."""
-    from backend.app.solver.room_constraints import _rooms_overlap
+    from backend.app.solver.timefold_engine.room_constraints import _rooms_overlap
     # Jour différent : jamais de chevauchement, quel que soit le reste.
     assert _rooms_overlap(1, "W", 0, 480, 60, 2, "W", 0, 480, 60) is False
     # Même jour, semaines disjointes (A vs B).
@@ -2287,7 +2288,7 @@ def test_rooms_overlap_matrix():
 # =====================================================================================
 
 def test_leaf_classroom_conflict_detects_same_room_same_slot(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     t1 = Teacher.create(db_session, {"code": "T_LCC1", "first_name": "Prof", "last_name": "LCC1", "school_id": school.id})
@@ -2314,7 +2315,7 @@ def test_leaf_classroom_conflict_detects_same_room_same_slot(db_session: Session
 
 
 def test_leaf_classroom_conflict_ignores_different_week(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     t1 = Teacher.create(db_session, {"code": "T_LCW1", "first_name": "Prof", "last_name": "LCW1", "school_id": school.id})
@@ -2340,7 +2341,7 @@ def test_leaf_classroom_conflict_ignores_different_week(db_session: Session):
 
 
 def test_leaf_classroom_conflict_ignores_different_period(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     t1 = Teacher.create(db_session, {"code": "T_LCP1", "first_name": "Prof", "last_name": "LCP1", "school_id": school.id})
@@ -2374,7 +2375,7 @@ def test_leaf_classroom_conflict_ignores_different_period(db_session: Session):
 
 
 def test_leaf_classroom_unsuited_penalizes_precise_room(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     teacher = Teacher.create(db_session, {"code": "T_LCU", "first_name": "Prof", "last_name": "LCU", "school_id": school.id})
@@ -2438,7 +2439,7 @@ def test_classroom_group_capacity_detects_concurrent_oversubscription(db_session
     """Le scénario de référence du plan salles §2.2(a) : 3 demandes concurrentes sur un groupe de
     2 salles, même créneau — doit être détecté comme infaisable, une pénalité par créneau-groupe
     en excès (ici 1 seul créneau-groupe concerné, donc 1)."""
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school, group, rooms, courses = _setup_group_capacity_scenario(db_session, room_count=2, demand_count=3, same_slot=True)
 
     result = explain_timetable_score(db_session, school.id)
@@ -2449,7 +2450,7 @@ def test_classroom_group_capacity_detects_concurrent_oversubscription(db_session
 def test_classroom_group_capacity_resolves_when_demands_spread_across_slots(db_session: Session):
     """Mêmes 3 demandes sur le même groupe de 2 salles, mais la 3e sur un créneau distinct : plus
     aucun créneau-groupe en excès (2 demandes max par créneau, jamais 3)."""
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school, group, rooms, courses = _setup_group_capacity_scenario(db_session, room_count=2, demand_count=3, same_slot=False)
 
     result = explain_timetable_score(db_session, school.id)
@@ -2461,7 +2462,7 @@ def test_classroom_group_capacity_excludes_unsuited_leaf_from_available_count(db
     la capacité disponible du groupe — 2 demandes concurrentes sur un groupe de 2 salles dont 1
     est Unsuited pour ce créneau doivent être détectées en excès (1 seule salle réellement
     disponible), alors que 2 demandes pour 2 salles nominales seraient normalement faisables."""
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     group = Classroom.create(db_session, {"code": "GRP_UNS", "name": "Groupe Unsuited", "school_id": school.id})
@@ -2517,7 +2518,7 @@ def _hard_score_only(db, school_id):
     fonctionne maintenant normalement (vérifié directement). Ce helper reste utilisé ici par choix
     (plus rapide, suffisant pour ces tests qui ne regardent que le score), pas par nécessité."""
     from timefold.solver import SolutionManager
-    from backend.app.solver.solver import _build_course_placement_problem, _get_solver_factory
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem, _get_solver_factory
     problem = _build_course_placement_problem(db, school_id)
     solution_manager = SolutionManager.create(_get_solver_factory())
     score = solution_manager.update(problem)
@@ -2525,7 +2526,7 @@ def _hard_score_only(db, school_id):
 
 
 def test_teacher_max_hours_per_day_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     teacher = Teacher.create(db_session, {"code": "T_MHD", "first_name": "Prof", "last_name": "Mhd", "school_id": school.id})
@@ -2546,7 +2547,7 @@ def test_teacher_max_hours_per_day_penalizes_excess(db_session: Session):
 
 
 def test_teacher_max_hours_per_am_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     teacher = Teacher.create(db_session, {"code": "T_MHAM", "first_name": "Prof", "last_name": "Mham", "school_id": school.id})
@@ -2567,7 +2568,7 @@ def test_teacher_max_hours_per_am_penalizes_excess(db_session: Session):
 
 
 def test_teacher_max_hours_per_pm_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     teacher = Teacher.create(db_session, {"code": "T_MHPM", "first_name": "Prof", "last_name": "Mhpm", "school_id": school.id})
@@ -2731,7 +2732,7 @@ def test_teacher_max_worked_pm_per_week_penalizes_excess(db_session: Session):
 
 
 def test_division_max_hours_per_day_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     division = Division.create(db_session, {"code": "DIV_MHD", "name": "Div Mhd", "school_id": school.id})
@@ -2752,7 +2753,7 @@ def test_division_max_hours_per_day_penalizes_excess(db_session: Session):
 
 
 def test_division_max_hours_per_am_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     division = Division.create(db_session, {"code": "DIV_MHAM", "name": "Div Mham", "school_id": school.id})
@@ -2773,7 +2774,7 @@ def test_division_max_hours_per_am_penalizes_excess(db_session: Session):
 
 
 def test_division_max_hours_per_pm_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     division = Division.create(db_session, {"code": "DIV_MHPM", "name": "Div Mhpm", "school_id": school.id})
@@ -2796,7 +2797,7 @@ def test_division_max_hours_per_pm_penalizes_excess(db_session: Session):
 def test_division_max_pedagogic_weight_per_day_penalizes_excess(db_session: Session):
     """School.max_pedagogic_weight_per_day (pas ResourceConstraint) — recopié sur PlanningDivision
     par _build_course_placement_problem (solver.py)."""
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     school.update(db_session, {"max_pedagogic_weight_per_day": 1.0})
     subject = db_session.query(Subject).first()
@@ -2819,7 +2820,7 @@ def test_division_max_pedagogic_weight_per_day_penalizes_excess(db_session: Sess
 
 
 def test_division_max_pedagogic_weight_per_am_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     school.update(db_session, {"max_pedagogic_weight_per_morning": 1.0})
     subject = db_session.query(Subject).first()
@@ -2841,7 +2842,7 @@ def test_division_max_pedagogic_weight_per_am_penalizes_excess(db_session: Sessi
 
 
 def test_division_max_pedagogic_weight_per_pm_penalizes_excess(db_session: Session):
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     school.update(db_session, {"max_pedagogic_weight_per_afternoon": 1.0})
     subject = db_session.query(Subject).first()
@@ -2869,7 +2870,7 @@ def test_non_teaching_staff_conflict_detects_same_staff_same_slot(db_session: Se
     d'observer `non_teaching_staff_conflict` est un placement virtuel (heatmap) : le cours cible
     reste non placé en base, `other_course` est déjà placé, et c'est l'évaluateur de score
     (solveur) qui détecte le conflit en positionnant virtuellement le cours cible."""
-    from backend.app.solver.solver import calculate_course_heatmap
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
     from backend.app.models.non_teaching_staff import NonTeachingStaff
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -2898,7 +2899,7 @@ def test_adjacent_same_subject_courses_reward_efficiency_and_penalize_variety(db
     efficiency, division_time_efficiency) et la pénalité de variété (student_group_subject_variety)
     — les trois contraintes n'avaient jusqu'ici aucun test (aucune occurrence de ces noms dans ce
     fichier avant cette série)."""
-    from backend.app.solver.solver import explain_timetable_score
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
     teacher = Teacher.create(db_session, {"code": "T_EFFVAR", "first_name": "Prof", "last_name": "Effvar", "school_id": school.id})
@@ -2998,7 +2999,7 @@ def test_classroom_assignment_resolving_one_child_does_not_double_decrement_gran
     de tout aléa du solveur sur qui obtient la seule salle disponible.
     """
     from types import SimpleNamespace
-    from backend.app.solver.room_solver import _write_back_classroom_assignment
+    from backend.app.solver.timefold_engine.classroom_assignment_adapter import _write_back_classroom_assignment
 
     school = db_session.query(School).first()
     subject = db_session.query(Subject).first()
@@ -3275,7 +3276,7 @@ def test_classroom_assignment_excludes_requirement_without_resolved_timeslot(db_
     CourseClassroomRequirement.create(db_session, {"course_id": course.id, "classroom_id": group.id, "quantity": 1})
     db_session.commit()
 
-    from backend.app.solver.room_solver import _build_classroom_assignment_problem
+    from backend.app.solver.timefold_engine.classroom_assignment_adapter import _build_classroom_assignment_problem
     problem = _build_classroom_assignment_problem(db_session, school.id)
 
     assert len(problem.assignments) == 0
@@ -3284,7 +3285,7 @@ def test_classroom_assignment_excludes_requirement_without_resolved_timeslot(db_
 def test_get_classroom_assignment_solver_factory_is_cached_across_calls(db_session: Session):
     """Pendant de test_get_solver_factory_is_cached_across_calls pour le domaine
     CLASSROOM_ASSIGNMENT — même cache, même raisonnement (voir room_solver.py)."""
-    from backend.app.solver.room_solver import _get_classroom_assignment_solver_factory
+    from backend.app.solver.timefold_engine.classroom_assignment_adapter import _get_classroom_assignment_solver_factory
 
     factory1 = _get_classroom_assignment_solver_factory()
     factory2 = _get_classroom_assignment_solver_factory()
@@ -3489,8 +3490,8 @@ def test_classroom_assignment_division_preferred_room_reward(db_session: Session
 
 def _continuity_assignment(id, minutes, duration, room_id, teacher_ids=None, division_ids=None,
                             week_type="W", period_mask=0):
-    from backend.app.solver.room_constraints import PlanningRoomAssignment
-    from backend.app.solver.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
     return PlanningRoomAssignment(
         id=id, course_id=id, day_of_week=1, minutes_from_midnight=minutes, duration_minutes=duration,
         week_type=week_type, period_mask=period_mask,
@@ -3503,7 +3504,7 @@ def test_count_room_continuity_breaks_matrix():
     """Fonction pure appelée depuis un ConstraintCollectors.to_list() (voir
     teacher_room_continuity_penalty) — chaque dimension isolée, même esprit que
     test_rooms_overlap_matrix."""
-    from backend.app.solver.room_constraints import _count_room_continuity_breaks
+    from backend.app.solver.timefold_engine.room_constraints import _count_room_continuity_breaks
 
     # Chaîne réelle A -> B -> A (3 cours du même prof, ordonnés) : 2 vrais changements de salle.
     rows = [
@@ -3804,7 +3805,7 @@ def test_build_classroom_assignment_problem_populates_fixed_booking_person_ids(d
     CourseClassroomRequirement.create(db_session, {"course_id": course.id, "classroom_id": room.id, "quantity": 1})
     db_session.commit()
 
-    from backend.app.solver.room_solver import _build_classroom_assignment_problem
+    from backend.app.solver.timefold_engine.classroom_assignment_adapter import _build_classroom_assignment_problem
     problem = _build_classroom_assignment_problem(db_session, school.id)
 
     assert len(problem.fixed_bookings) == 1
@@ -3820,7 +3821,7 @@ def test_build_classroom_assignment_problem_partial_threads_optimize_target(db_s
     fait PlanningRoomOptimizationSettings est toujours peuplé (jamais de liste vide, voir
     l'assertion défensive de _build_classroom_assignment_problem)."""
     from functools import partial
-    from backend.app.solver.room_solver import _build_classroom_assignment_problem
+    from backend.app.solver.timefold_engine.classroom_assignment_adapter import _build_classroom_assignment_problem
 
     school = db_session.query(School).first()
     build_fn = partial(_build_classroom_assignment_problem, optimize_target="DIVISION")
@@ -3846,7 +3847,7 @@ def test_solver_state_enqueue_tracks_queue_position_and_length():
     que ce test démarre. On mesure donc la longueur de base avant d'enfiler nos deux slugs, plutôt
     que de supposer une file vide — sans quoi ce test est fragile à l'ordre d'exécution de la
     suite complète (observé : passe isolément, échoue dans `pytest backend/tests/` au complet)."""
-    from backend.app.solver.solver import SolverState
+    from backend.app.solver.solver_orchestration import SolverState
     try:
         _, baseline_length = SolverState.queue_snapshot("test_slug_queue_probe_unused")
         SolverState.enqueue("test_slug_queue_a", kind="COURSE_PLACEMENT")
@@ -3872,7 +3873,7 @@ def test_solver_state_stop_solving_marks_cancel_while_still_queued():
     vérifie pas une position absolue (==1) : `_queue_order` est partagée par toute la suite (voir
     le commentaire de test_solver_state_enqueue_tracks_queue_position_and_length ci-dessus),
     d'autres slugs peuvent déjà être en file avant ce test."""
-    from backend.app.solver.solver import SolverState
+    from backend.app.solver.solver_orchestration import SolverState
     try:
         SolverState.enqueue("test_slug_stop_queued")
 
@@ -3890,7 +3891,7 @@ def test_solver_state_stop_solving_terminates_active_solver():
     """Cas « déjà en cours de résolution » (pas en file) : stop_solving doit appeler
     terminate_early() sur le solveur actif, et ne jamais laisser une exception de
     terminate_early() se propager (cf. `except Exception: pass`)."""
-    from backend.app.solver.solver import SolverState
+    from backend.app.solver.solver_orchestration import SolverState
 
     class _FakeSolver:
         def __init__(self):
@@ -3913,7 +3914,7 @@ def test_solver_state_stop_solving_terminates_active_solver():
 
 
 def test_solver_state_set_not_solving_resets_full_state():
-    from backend.app.solver.solver import SolverState
+    from backend.app.solver.solver_orchestration import SolverState
 
     SolverState.set_solving("test_slug_reset", object(), time_limit_seconds=30, kind="CLASSROOM_ASSIGNMENT", pipeline_step=2, pipeline_total_steps=2)
     SolverState.set_progress("test_slug_reset", hard_score=-1000, soft_score=5)

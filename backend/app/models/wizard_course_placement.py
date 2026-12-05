@@ -47,7 +47,7 @@ class WizardCoursePlacement(TransientModel):
 
     @requires_access("write")
     def rpc_start_course_placement(self, db: Session) -> dict:
-        from backend.app.solver.solver import start_course_placement_async
+        from backend.app.solver.course_placement_solver import start_course_placement_async
 
         start_course_placement_async(None, db_registry.slug_for_session(db))
         return {"status": "success", "mutated_resources": ["courses"]}

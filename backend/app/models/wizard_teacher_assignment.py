@@ -12,7 +12,7 @@ from backend.app.models.base import TransientModel, requires_access
 from backend.app.models.service import Service
 from backend.app.models.teacher import Teacher
 from backend.app.models.division import Division
-from backend.app.solver.teacher_assignment import compute_assignment_proposal
+from backend.app.solver.teacher_assignment_solver import compute_assignment_proposal
 from backend.app.core.html_text import esc
 
 

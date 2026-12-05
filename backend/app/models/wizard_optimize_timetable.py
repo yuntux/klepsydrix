@@ -5,7 +5,8 @@ uniquement les 3 champs simples décrits au plan §5 ("deux durées + une case �
 réglages avancés propres à la phase salles (max_compute_classroom_seconds/
 max_no_progress_classroom_seconds) restent programmatiques, avec repli sur
 SOLVER_TIME_LIMIT_SECONDS/SOLVER_UNIMPROVED_TIME_LIMIT_SECONDS (voir
-solver.py::start_optimize_pipeline_async) — pas exposés dans ce wizard volontairement simple.
+optimize_pipeline_solver.py::start_optimize_pipeline_async) — pas exposés dans ce wizard
+volontairement simple.
 """
 from sqlalchemy.orm import Session
 from backend.app.models.base import TransientModel, requires_access
@@ -73,7 +74,7 @@ class WizardOptimizeTimetable(TransientModel):
     @requires_access("write")
     def rpc_start_optimize(self, db: Session, max_compute_seconds: int, max_no_progress_seconds: int,
                             replace_rooms_with_groups: bool) -> dict:
-        from backend.app.solver.solver import start_optimize_pipeline_async
+        from backend.app.solver.optimize_pipeline_solver import start_optimize_pipeline_async
 
         if not (1 <= max_compute_seconds <= settings.SOLVER_OPTIMIZE_MAX_COMPUTE_CEILING_SECONDS):
             raise ValueError(

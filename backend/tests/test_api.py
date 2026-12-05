@@ -45,7 +45,9 @@ def setup_dependency_overrides():
     app.dependency_overrides.pop(get_db, None)
     app.dependency_overrides.pop(current_db_user, None)
 
-import backend.app.solver.solver
+import backend.app.solver.solver_orchestration
+import backend.app.solver.timefold_engine.course_placement_adapter
+from backend.app.solver.engine_protocol import TerminationPolicy
 from backend.app.core.config import settings
 
 def mock_start_course_placement(school_id=None, slug=None):
@@ -57,15 +59,13 @@ def mock_start_course_placement(school_id=None, slug=None):
     try:
         phases = [{
             "kind": "COURSE_PLACEMENT",
-            "build_fn": backend.app.solver.solver._build_course_placement_problem,
-            "solver_factory_fn": backend.app.solver.solver._get_solver_factory,
-            "termination_config": backend.app.solver.solver._course_placement_termination_config(
+            "engine": backend.app.solver.timefold_engine.course_placement_adapter.TIMEFOLD_COURSE_PLACEMENT,
+            "policy": TerminationPolicy(
                 best_score_feasible=True, spent_limit_seconds=settings.SOLVER_COURSE_PLACEMENT_CEILING_SECONDS,
             ),
-            "write_back_fn": lambda db, sid, sol: backend.app.solver.solver._write_back_course_placement(db, sid, sol),
         }]
-        backend.app.solver.solver.SolverState.enqueue(slug, kind="COURSE_PLACEMENT", pipeline_total_steps=1)
-        backend.app.solver.solver._run_job_phases(db, db, school_id, slug, "COURSE_PLACEMENT", phases)
+        backend.app.solver.solver_orchestration.SolverState.enqueue(slug, kind="COURSE_PLACEMENT", pipeline_total_steps=1)
+        backend.app.solver.solver_orchestration._run_job_phases(db, db, school_id, slug, "COURSE_PLACEMENT", phases)
     finally:
         db.close()
 

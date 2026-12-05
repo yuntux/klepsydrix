@@ -29,7 +29,7 @@ from timefold.solver.domain import (
 )
 from timefold.solver.score import constraint_provider, ConstraintFactory, Joiners, Constraint, HardSoftScore, ConstraintCollectors
 
-from backend.app.solver.constraints import (
+from backend.app.solver.timefold_engine.constraints import (
     PlanningClassroom,
     PlanningPreference,
     weeks_overlap,

@@ -31,6 +31,14 @@ _JUSTIFICATION_TERMS = ("mode système", "mode systeme", "hors requête", "hors 
 _EXEMPT_FILES = {
     "core/database.py",       # get_db : c'est LUI qui ouvre la session des requêtes HTTP
     "core/init_demo.py",      # seed : script hors ligne par nature
+    # Scripts manuels de comparaison Python/Java du hook heatmap expérimental (voir
+    # solver/timefold_engine/java_heatmap_hook/README.md) : jamais exécutés par l'app ni par la
+    # suite pytest, toujours lancés à la main hors de toute requête HTTP — entrés dans le
+    # périmètre de ce garde-fou suite au déplacement de experimental_java_heatmap/ sous
+    # backend/app/ (plan_migration_multi_solver.md §1.B).
+    "solver/timefold_engine/java_heatmap_hook/test_compare.py",
+    "solver/timefold_engine/java_heatmap_hook/test_java_heatmap.py",
+    "solver/timefold_engine/java_heatmap_hook/test_python_incremental.py",
 }
 
 

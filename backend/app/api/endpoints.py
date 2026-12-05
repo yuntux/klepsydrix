@@ -15,11 +15,9 @@ from backend.app.models.course_classroom_requirement import CourseClassroomRequi
 from backend.app.models.non_teaching_staff import NonTeachingStaff
 from backend.app.models.group import Group
 from backend.app.models.constraint import ResourceConstraint, SubjectToSubjectConstraint
-from backend.app.solver.solver import (
-    start_course_placement_async,
-    start_classroom_assignment_async,
-    SolverState,
-)
+from backend.app.solver.course_placement_solver import start_course_placement_async
+from backend.app.solver.classroom_assignment_solver import start_classroom_assignment_async
+from backend.app.solver.solver_orchestration import SolverState
 
 router = APIRouter(prefix="/api/timetable")
 
@@ -85,7 +83,7 @@ def _require_course_access(db: Session, operation: str):
 def get_status(db: Session = Depends(get_db)):
     return SolverState.get_snapshot(db_registry.slug_for_session(db))
 
-from backend.app.solver.solver import explain_timetable_score, calculate_course_heatmap
+from backend.app.solver.course_placement_solver import explain_timetable_score, calculate_course_heatmap
 
 @router.get("/score")
 def get_score(school_id: Optional[int] = None, db: Session = Depends(get_db)):

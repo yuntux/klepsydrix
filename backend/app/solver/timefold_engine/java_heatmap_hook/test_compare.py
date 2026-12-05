@@ -6,13 +6,11 @@ def test_api():
     db = SessionLocal()
     course_id = 1
     school_id = None
-    
-    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "backend")))
-    
-    from app.solver.solver import _build_planning_problem, _get_solver_factory
-    from experimental_java_heatmap.heatmap_proxy import calculate_heatmap_java
 
-    problem = _build_planning_problem(db, school_id)
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem, _get_solver_factory
+    from backend.app.solver.timefold_engine.java_heatmap_hook.heatmap_proxy import calculate_heatmap_java
+
+    problem = _build_course_placement_problem(db, school_id)
     solver_factory = _get_solver_factory()
     
     target_course = next((c for c in problem.courses if c.id == course_id), None)

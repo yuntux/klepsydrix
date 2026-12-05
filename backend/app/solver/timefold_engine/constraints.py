@@ -26,9 +26,9 @@ from timefold.solver.domain._annotations import ensure_init
 # pratique mais possible) écrirait alors un `hs_err_pid<N>.log` dans le répertoire COURANT du
 # process (la racine du dépôt, voir start_services.sh — uvicorn y est lancé sans `cd` préalable),
 # jamais nettoyé ; et sans `-Xmx` explicite, la JVM (partagée par TOUTES les résolutions du
-# process, voir solver.py) se laisse par défaut jusqu'à 1/4 de la RAM de la machine — un risque de
-# swap si plusieurs résolutions volumineuses tournent en même temps (voir architecture.md,
-# "Concurrence des résolutions"). `timefold.solver.init(...)`, appelé explicitement AVANT ce
+# process, voir solver_orchestration.py) se laisse par défaut jusqu'à 1/4 de la RAM de la machine —
+# un risque de swap si plusieurs résolutions volumineuses tournent en même temps (voir
+# architecture.md, "Concurrence des résolutions"). `timefold.solver.init(...)`, appelé explicitement AVANT ce
 # `ensure_init()` (qui lève `RuntimeError` si appelé après que la JVM a démarré), permet de fixer
 # les deux (`-XX:ErrorFile=...`, `-Xmx...`).
 import jpype
@@ -38,7 +38,10 @@ if not jpype.isJVMStarted():
     import timefold.solver
     from backend.app.core.config import settings
 
-    _jvm_log_dir = Path(__file__).resolve().parents[3] / "log_jvm"
+    # parents[4] (pas [3]) : un niveau de plus que l'ancien emplacement
+    # (backend/app/solver/constraints.py), suite au déplacement de ce fichier dans timefold_engine/
+    # (voir plan_migration_multi_solver.md §1.C/1.E) — vise toujours la racine du dépôt.
+    _jvm_log_dir = Path(__file__).resolve().parents[4] / "log_jvm"
     _jvm_log_dir.mkdir(exist_ok=True)
     timefold.solver.init(
         get_default_jvm_path(),

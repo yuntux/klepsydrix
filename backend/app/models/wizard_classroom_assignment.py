@@ -63,7 +63,7 @@ class WizardClassroomAssignment(TransientModel):
 
     @requires_access("write")
     def rpc_start_classroom_assignment(self, db: Session, optimize_target: str) -> dict:
-        from backend.app.solver.solver import start_classroom_assignment_async
+        from backend.app.solver.classroom_assignment_solver import start_classroom_assignment_async
 
         if optimize_target not in ("TEACHER", "DIVISION"):
             raise ValueError("Priorité de continuité invalide.")

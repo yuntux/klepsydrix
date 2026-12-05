@@ -69,7 +69,7 @@ Si des modifications sont apportées à `HeatmapEvaluator.java`, le JAR doit êt
 Depuis le répertoire racine du projet, exécuter :
 
 ```bash
-cd backend/experimental_java_heatmap
+cd backend/app/solver/timefold_engine/java_heatmap_hook
 # 1. Nettoyer et compiler le projet Maven
 ./apache-maven-3.9.6/bin/mvn clean package
 
