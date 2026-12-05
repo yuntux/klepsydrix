@@ -92,8 +92,19 @@ class PlanningDivision:
     max_pedagogic_weight_per_afternoon: typing.Optional[float] = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class PlanningTimeslot:
+    """frozen=True (et non le simple @dataclass des autres faits de ce fichier) : nécessaire pour
+    que cette classe reste hachable en Python pur. Par défaut, un dataclass avec eq=True (implicite)
+    et frozen=False met __hash__ à None — sans incidence sur l'évaluation normale du score (tout
+    reste traduit en bytecode JVM par JPype, qui utilise hashCode/equals Java), mais
+    SolutionManager.explain() a besoin de manipuler ces objets comme des set/dict Python natifs pour
+    les 7 contraintes qui groupent via ConstraintCollectors.to_set(lambda teacher, course:
+    course.timeslot) (teacher_max_hours_per_pm, teacher_only_one_half_day_per_day,
+    teacher_late_start_limit, teacher_early_end_limit, teacher_max_presence_days,
+    teacher_min_free_days, teacher_max_worked_am) — sans frozen=True, explain_timetable_score
+    plantait (TypeError: unhashable type: 'PlanningTimeslot') dès que l'une de ces contraintes
+    était active. Jamais muté après construction (vérifié), donc sans risque."""
     id: int
     day_of_week: int
     minutes_from_midnight: int

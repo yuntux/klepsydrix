@@ -2496,6 +2496,437 @@ def test_classroom_group_capacity_excludes_unsuited_leaf_from_available_count(db
 
 
 # =====================================================================================
+# Contraintes réglementaires enseignants/divisions (constraints.py, architecture.md §8) — avant
+# cette série, ResourceConstraint n'était jamais instanciée dans la suite de tests (Phase 0 du
+# plan de migration multi-solveurs, pré-requis avant Phase 1 : vérifier que la couverture est
+# réellement couvrante). Même style que les tests de contraintes de salle ci-dessus : cours
+# épinglés (is_pinned=True), explain_timetable_score (pas de solve complet) pour isoler
+# précisément la contrainte testée. Durée uniforme de 30 min (= STANDARD_TIMESLOT_DURATION de la
+# fixture) pour ne jamais déclencher "Course day overflow" par effet de bord.
+# =====================================================================================
+
+def _hard_score_only(db, school_id):
+    """Historique (corrigé depuis) : `explain_timetable_score` plantait avec `TypeError: unhashable
+    type: 'PlanningTimeslot'` dès qu'une des 7 contraintes groupées par
+    `ConstraintCollectors.to_set(lambda ...: course.timeslot)` (teacher_late_start_limit,
+    teacher_early_end_limit, teacher_max_presence_days, teacher_min_free_days,
+    teacher_max_worked_am/pm, teacher_only_one_half_day_per_day) était violée — jpyinterpreter ne
+    sait pas convertir un `Set[PlanningTimeslot]` en objets Python natifs pour le dépliage des
+    justifications de `SolutionManager.explain()` si la classe n'est pas hachable. Corrigé en
+    passant `PlanningTimeslot` en `@dataclass(frozen=True)` (constraints.py) — `explain_timetable_score`
+    fonctionne maintenant normalement (vérifié directement). Ce helper reste utilisé ici par choix
+    (plus rapide, suffisant pour ces tests qui ne regardent que le score), pas par nécessité."""
+    from timefold.solver import SolutionManager
+    from backend.app.solver.solver import _build_course_placement_problem, _get_solver_factory
+    problem = _build_course_placement_problem(db, school_id)
+    solution_manager = SolutionManager.create(_get_solver_factory())
+    score = solution_manager.update(problem)
+    return score.hard_score, score.soft_score
+
+
+def test_teacher_max_hours_per_day_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MHD", "first_name": "Prof", "last_name": "Mhd", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_hours_per_day": 2})
+    db_session.commit()
+
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Teacher max hours per day"]["count"] == 1
+    assert result["matches"]["Teacher max hours per day"]["hard"] == -10000
+
+
+def test_teacher_max_hours_per_am_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MHAM", "first_name": "Prof", "last_name": "Mham", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_hours_per_am": 2})
+    db_session.commit()
+
+    for minutes in (480, 510, 540):  # 8h00-9h30, avant la césure midi par défaut (12h00)
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Teacher max hours per morning"]["count"] == 1
+    assert result["matches"]["Teacher max hours per morning"]["hard"] == -10000
+
+
+def test_teacher_max_hours_per_pm_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MHPM", "first_name": "Prof", "last_name": "Mhpm", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_hours_per_pm": 2})
+    db_session.commit()
+
+    for minutes in (780, 810, 840):  # 13h00-14h30, après la césure midi par défaut (12h00)
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Teacher max hours per afternoon"]["count"] == 1
+    assert result["matches"]["Teacher max hours per afternoon"]["hard"] == -10000
+
+
+def test_teacher_only_one_half_day_per_day_penalizes_mixed_am_pm(db_session: Session):
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_OOHD", "first_name": "Prof", "last_name": "Oohd", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "only_one_half_day_per_day": True})
+    db_session.commit()
+
+    ts_am = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts_pm = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 780})
+    for ts in (ts_am, ts_pm):
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -1000
+
+
+def test_teacher_late_start_limit_penalizes_early_arrival(db_session: Session):
+    """Couvre aussi time_to_minutes (constraints.py), jamais tracée par coverage.py (appelée
+    uniquement depuis un lambda JPype) et sans AUCUN test, direct ou intégré, avant celui-ci."""
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_LSL", "first_name": "Prof", "last_name": "Lsl", "school_id": school.id})
+    # late_start_days_per_week=5 : aucun jour ne peut commencer avant 09:00 (5 - 5 = 0 jour toléré)
+    ResourceConstraint.create(db_session, {
+        "resource_type": "Teacher", "resource_id": teacher.id,
+        "late_start_time": "09:00", "late_start_days_per_week": 5,
+    })
+    db_session.commit()
+
+    ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})  # 08h00 < 09h00
+    Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+    })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -10000
+
+
+def test_teacher_early_end_limit_penalizes_late_departure(db_session: Session):
+    """Couvre aussi time_to_minutes (constraints.py), même raison que le test précédent."""
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_EEL", "first_name": "Prof", "last_name": "Eel", "school_id": school.id})
+    ResourceConstraint.create(db_session, {
+        "resource_type": "Teacher", "resource_id": teacher.id,
+        "early_end_time": "16:00", "early_end_days_per_week": 5,
+    })
+    db_session.commit()
+
+    ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 960})  # 16h00 >= 16h00
+    Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+    })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -10000
+
+
+def test_teacher_max_presence_days_per_week_penalizes_excess(db_session: Session):
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MPD", "first_name": "Prof", "last_name": "Mpd", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_presence_days_per_week": 2})
+    db_session.commit()
+
+    for day in (1, 2, 3):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 480})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -10000
+
+
+def test_teacher_min_free_days_per_week_penalizes_insufficient(db_session: Session):
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MFD", "first_name": "Prof", "last_name": "Mfd", "school_id": school.id})
+    # min_free_days_per_week=4 : au plus 1 jour travaillé toléré (5 - 4 = 1)
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "min_free_days_per_week": 4})
+    db_session.commit()
+
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 480})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -10000
+
+
+def test_teacher_max_worked_am_per_week_penalizes_excess(db_session: Session):
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MWAM", "first_name": "Prof", "last_name": "Mwam", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_worked_am_per_week": 1})
+    db_session.commit()
+
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 480})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -10000
+
+
+def test_teacher_max_worked_pm_per_week_penalizes_excess(db_session: Session):
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MWPM", "first_name": "Prof", "last_name": "Mwpm", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_worked_pm_per_week": 1})
+    db_session.commit()
+
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 780})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    hard, _ = _hard_score_only(db_session, school.id)
+    assert hard == -10000
+
+
+def test_division_max_hours_per_day_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_MHD", "name": "Div Mhd", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Division", "resource_id": division.id, "max_hours_per_day": 2})
+    db_session.commit()
+
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Division max hours per day"]["count"] == 1
+    assert result["matches"]["Division max hours per day"]["hard"] == -10000
+
+
+def test_division_max_hours_per_am_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_MHAM", "name": "Div Mham", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Division", "resource_id": division.id, "max_hours_per_am": 2})
+    db_session.commit()
+
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Division max hours per morning"]["count"] == 1
+    assert result["matches"]["Division max hours per morning"]["hard"] == -10000
+
+
+def test_division_max_hours_per_pm_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_MHPM", "name": "Div Mhpm", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Division", "resource_id": division.id, "max_hours_per_pm": 2})
+    db_session.commit()
+
+    for minutes in (780, 810, 840):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Division max hours per afternoon"]["count"] == 1
+    assert result["matches"]["Division max hours per afternoon"]["hard"] == -10000
+
+
+def test_division_max_pedagogic_weight_per_day_penalizes_excess(db_session: Session):
+    """School.max_pedagogic_weight_per_day (pas ResourceConstraint) — recopié sur PlanningDivision
+    par _build_course_placement_problem (solver.py)."""
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    school.update(db_session, {"max_pedagogic_weight_per_day": 1.0})
+    subject = db_session.query(Subject).first()
+    subject.update(db_session, {"pedagogic_weight": 2.0})
+    division = Division.create(db_session, {"code": "DIV_MPWD", "name": "Div Mpwd", "school_id": school.id})
+    db_session.commit()
+
+    # pedagogic_weight_total = 2.0 * (30/60) = 1.0 par cours -> 2 cours = 2.0 > 1.0
+    for minutes in (480, 510):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Division max pedagogic weight per day"]["count"] == 1
+    assert result["matches"]["Division max pedagogic weight per day"]["hard"] == -10000
+
+
+def test_division_max_pedagogic_weight_per_am_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    school.update(db_session, {"max_pedagogic_weight_per_morning": 1.0})
+    subject = db_session.query(Subject).first()
+    subject.update(db_session, {"pedagogic_weight": 2.0})
+    division = Division.create(db_session, {"code": "DIV_MPWAM", "name": "Div Mpwam", "school_id": school.id})
+    db_session.commit()
+
+    for minutes in (480, 510):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Division max pedagogic weight per morning"]["count"] == 1
+    assert result["matches"]["Division max pedagogic weight per morning"]["hard"] == -10000
+
+
+def test_division_max_pedagogic_weight_per_pm_penalizes_excess(db_session: Session):
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    school.update(db_session, {"max_pedagogic_weight_per_afternoon": 1.0})
+    subject = db_session.query(Subject).first()
+    subject.update(db_session, {"pedagogic_weight": 2.0})
+    division = Division.create(db_session, {"code": "DIV_MPWPM", "name": "Div Mpwpm", "school_id": school.id})
+    db_session.commit()
+
+    for minutes in (780, 810):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Division max pedagogic weight per afternoon"]["count"] == 1
+    assert result["matches"]["Division max pedagogic weight per afternoon"]["hard"] == -10000
+
+
+def test_non_teaching_staff_conflict_detects_same_staff_same_slot(db_session: Session):
+    """validate_placement_conflicts (course.py, BR-001) interdit de PERSISTER deux cours
+    partageant un même personnel non-enseignant sur un créneau qui se chevauche — donc, comme
+    pour `teacher_conflict` (cf. test_calculate_course_heatmap_... ci-dessus), le seul moyen
+    d'observer `non_teaching_staff_conflict` est un placement virtuel (heatmap) : le cours cible
+    reste non placé en base, `other_course` est déjà placé, et c'est l'évaluateur de score
+    (solveur) qui détecte le conflit en positionnant virtuellement le cours cible."""
+    from backend.app.solver.solver import calculate_course_heatmap
+    from backend.app.models.non_teaching_staff import NonTeachingStaff
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    staff = NonTeachingStaff.create(db_session, {"first_name": "Assia", "last_name": "Surveillante", "role": "Surveillant", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    db_session.commit()
+
+    other_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "non_teaching_staff_ids": [staff.id], "timeslot_id": ts1.id,
+    })
+    course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "non_teaching_staff_ids": [staff.id],
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, course.id, school.id)
+    assert heatmap[str(ts1.id)]["hard"] == -1000
+    assert "Non-teaching staff conflict" in [r["name"] for r in heatmap[str(ts1.id)]["reasons"]]
+
+
+def test_adjacent_same_subject_courses_reward_efficiency_and_penalize_variety(db_session: Session):
+    """Une paire de cours adjacents (même jour, écart == duration_minutes), même matière, même
+    professeur et même division déclenche à la fois les récompenses d'efficacité (teacher_time_
+    efficiency, division_time_efficiency) et la pénalité de variété (student_group_subject_variety)
+    — les trois contraintes n'avaient jusqu'ici aucun test (aucune occurrence de ces noms dans ce
+    fichier avant cette série)."""
+    from backend.app.solver.solver import explain_timetable_score
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_EFFVAR", "first_name": "Prof", "last_name": "Effvar", "school_id": school.id})
+    division = Division.create(db_session, {"code": "DIV_EFFVAR", "name": "Div Effvar", "student_count": 25, "color": "#CCCCCC", "school_id": school.id})
+    db_session.commit()
+
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "division_ids": [division.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "division_ids": [division.id], "timeslot_id": ts2.id, "is_pinned": True,
+    })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    assert result["matches"]["Teacher time efficiency"]["count"] == 1
+    assert result["matches"]["Teacher time efficiency"]["soft"] == 1
+    assert result["matches"]["Division time efficiency"]["count"] == 1
+    assert result["matches"]["Division time efficiency"]["soft"] == 1
+    assert result["matches"]["Student group subject variety"]["count"] == 1
+    assert result["matches"]["Student group subject variety"]["soft"] == -1
+
+
+# =====================================================================================
 # Domaine CLASSROOM_ASSIGNMENT (plan salles §3) — résolution de la salle précise, séparée du
 # placement horaire (COURSE_PLACEMENT ci-dessus). solve_classroom_assignment (room_solver.py)
 # construit le problème, résout, et écrit le résultat en base en un seul appel — pas de
@@ -3316,6 +3747,45 @@ def test_classroom_assignment_teacher_continuity_with_fixed_booking_overrides_pr
     assert resolved.id == room_fixed.id
 
 
+def test_classroom_assignment_division_continuity_with_fixed_booking_overrides_preference(db_session: Session):
+    """Pendant, côté DIVISION, de test_classroom_assignment_teacher_continuity_with_fixed_booking_
+    overrides_preference ci-dessus — jusqu'ici aucun test ne couvrait
+    division_room_continuity_with_fixed_booking (seules les contreparties TEACHER de cette
+    contrainte, et DIVISION de la continuité SANS réservation fixe, avaient un test)."""
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_FIXCONT3", "name": "Div Fixcont3", "school_id": school.id})
+    t1 = Teacher.create(db_session, {"code": "T_FIXCONT1", "first_name": "Prof", "last_name": "Fixcont1", "school_id": school.id})
+    t2 = Teacher.create(db_session, {"code": "T_FIXCONT2", "first_name": "Prof", "last_name": "Fixcont2", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+
+    group = Classroom.create(db_session, {"code": "GRP-FIXCONT2", "name": "Grp", "school_id": school.id})
+    room_other = Classroom.create(db_session, {"code": "ROTH-FIXCONT2", "name": "Salle autre", "school_id": school.id, "parent_classroom_id": group.id})
+    room_fixed = Classroom.create(db_session, {"code": "RFIX-FIXCONT2", "name": "Salle fixe", "school_id": school.id, "parent_classroom_id": group.id})
+
+    division.update(db_session, {"preferred_classroom_id": room_other.id})
+
+    course_group = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "timeslot_id": ts1.id, "teacher_ids": [t1.id], "division_ids": [division.id],
+    })
+    course_fixed = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "timeslot_id": ts2.id, "teacher_ids": [t2.id], "division_ids": [division.id],
+    })
+    CourseClassroomRequirement.create(db_session, {"course_id": course_group.id, "classroom_id": group.id, "quantity": 1})
+    CourseClassroomRequirement.create(db_session, {"course_id": course_fixed.id, "classroom_id": room_fixed.id, "quantity": 1})
+    db_session.commit()
+
+    solution = solve_classroom_assignment(db_session, school.id, optimize_target="DIVISION")
+
+    assert solution.score.hard_score == 0
+    resolved = solution.assignments[0].classroom
+    assert resolved is not None
+    assert resolved.id == room_fixed.id
+
+
 def test_build_classroom_assignment_problem_populates_fixed_booking_person_ids(db_session: Session):
     """Vérifie directement le site de construction (room_solver.py, ~ligne 169) : teacher_ids/
     division_ids doivent être recopiés sur PlanningFixedRoomBooking, pas laissés à leur défaut
@@ -3358,3 +3828,102 @@ def test_build_classroom_assignment_problem_partial_threads_optimize_target(db_s
 
     assert len(problem.optimization_settings) == 1
     assert problem.optimization_settings[0].optimize_target == "DIVISION"
+
+
+# =====================================================================================
+# SolverState (solver.py) — file d'attente et suivi de progression. Classe entièrement en Python
+# pur (threading.Lock, pas de JPype) : aucune limite de traçabilité coverage.py ici, contrairement
+# aux contraintes ci-dessus — ces tests visaient un VRAI trou (zéro test jusqu'ici, confirmé par
+# grep). `_queue_order`/`_cancel_requested`/`_states` sont des attributs de CLASSE partagés par
+# toute la suite : chaque test utilise un slug unique et se nettoie (dequeue/set_not_solving) pour
+# ne jamais polluer un test exécuté après lui.
+# =====================================================================================
+
+def test_solver_state_enqueue_tracks_queue_position_and_length():
+    """`_queue_order` est un attribut de CLASSE partagé par TOUT le process (donc par toute la
+    suite pytest, pas seulement ce test) : un job réel d'un autre test (ex. un /optimize dont le
+    thread d'arrière-plan n'a pas encore fini de dequeue) peut laisser la file non vide avant même
+    que ce test démarre. On mesure donc la longueur de base avant d'enfiler nos deux slugs, plutôt
+    que de supposer une file vide — sans quoi ce test est fragile à l'ordre d'exécution de la
+    suite complète (observé : passe isolément, échoue dans `pytest backend/tests/` au complet)."""
+    from backend.app.solver.solver import SolverState
+    try:
+        _, baseline_length = SolverState.queue_snapshot("test_slug_queue_probe_unused")
+        SolverState.enqueue("test_slug_queue_a", kind="COURSE_PLACEMENT")
+        SolverState.enqueue("test_slug_queue_b", kind="COURSE_PLACEMENT")
+
+        snapshot_a = SolverState.get_snapshot("test_slug_queue_a")
+        assert snapshot_a["status"] == "QUEUED"
+        assert snapshot_a["queue_position"] == baseline_length + 1
+        assert snapshot_a["queue_length"] == baseline_length + 2
+
+        snapshot_b = SolverState.get_snapshot("test_slug_queue_b")
+        assert snapshot_b["queue_position"] == baseline_length + 2
+        assert snapshot_b["queue_length"] == baseline_length + 2
+    finally:
+        SolverState.dequeue("test_slug_queue_a")
+        SolverState.dequeue("test_slug_queue_b")
+
+
+def test_solver_state_stop_solving_marks_cancel_while_still_queued():
+    """stop_solving sur un job encore EN FILE positionne stop_requested ET cancel_requested, mais
+    ne retire PAS le slug de la file lui-même (c'est _run_job, au moment où il consulte
+    is_cancel_requested, qui s'en retire via dequeue) — voir le docstring de stop_solving. Ne
+    vérifie pas une position absolue (==1) : `_queue_order` est partagée par toute la suite (voir
+    le commentaire de test_solver_state_enqueue_tracks_queue_position_and_length ci-dessus),
+    d'autres slugs peuvent déjà être en file avant ce test."""
+    from backend.app.solver.solver import SolverState
+    try:
+        SolverState.enqueue("test_slug_stop_queued")
+
+        SolverState.stop_solving("test_slug_stop_queued")
+
+        assert SolverState.is_stop_requested("test_slug_stop_queued") is True
+        assert SolverState.is_cancel_requested("test_slug_stop_queued") is True
+        position, _ = SolverState.queue_snapshot("test_slug_stop_queued")
+        assert position is not None
+    finally:
+        SolverState.dequeue("test_slug_stop_queued")
+
+
+def test_solver_state_stop_solving_terminates_active_solver():
+    """Cas « déjà en cours de résolution » (pas en file) : stop_solving doit appeler
+    terminate_early() sur le solveur actif, et ne jamais laisser une exception de
+    terminate_early() se propager (cf. `except Exception: pass`)."""
+    from backend.app.solver.solver import SolverState
+
+    class _FakeSolver:
+        def __init__(self):
+            self.terminate_early_called = False
+
+        def terminate_early(self):
+            self.terminate_early_called = True
+            raise RuntimeError("boom")
+
+    try:
+        fake_solver = _FakeSolver()
+        SolverState.set_solving("test_slug_stop_active", fake_solver)
+
+        SolverState.stop_solving("test_slug_stop_active")  # ne doit pas laisser propager RuntimeError
+
+        assert fake_solver.terminate_early_called is True
+        assert SolverState.is_stop_requested("test_slug_stop_active") is True
+    finally:
+        SolverState.set_not_solving("test_slug_stop_active")
+
+
+def test_solver_state_set_not_solving_resets_full_state():
+    from backend.app.solver.solver import SolverState
+
+    SolverState.set_solving("test_slug_reset", object(), time_limit_seconds=30, kind="CLASSROOM_ASSIGNMENT", pipeline_step=2, pipeline_total_steps=2)
+    SolverState.set_progress("test_slug_reset", hard_score=-1000, soft_score=5)
+
+    SolverState.set_not_solving("test_slug_reset")
+
+    snapshot = SolverState.get_snapshot("test_slug_reset")
+    assert snapshot["status"] == "NOT_SOLVING"
+    assert snapshot["progress"] is None
+    assert snapshot["time_limit_seconds"] is None
+    assert snapshot["pipeline_step"] == 1
+    assert snapshot["pipeline_total_steps"] == 1
+    assert SolverState.is_stop_requested("test_slug_reset") is False
