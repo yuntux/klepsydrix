@@ -1,0 +1,1127 @@
+# Plan de Migration — Architecture Multi-Solveurs (Timefold / SolverForge)
+
+**Statut** : Brouillon de planification, non tranché — à valider avant exécution.
+**Contexte** : suite à la lecture de `backend/README.md`, `backend/experimental_java_heatmap/README.md`,
+`idees_optimisation_multi_etablissement.md` et de la discussion exploratoire Gemini sur la migration
+vers un moteur Rust (`solverforge`), ce document planifie le passage d'une architecture mono-moteur
+(Timefold Python/JPype) à une architecture où le moteur de résolution est un choix explicite,
+swappable, entre **Timefold** (actuel) et **SolverForge** (Rust, à construire).
+
+**Principe directeur, valable pour les 5 phases** : zéro régression fonctionnelle à chaque étape.
+Chaque phase se termine par un redémarrage complet + rejeu de la suite de tests avant de passer à la
+suivante. On ne avance jamais sur la base d'une phase non vérifiée.
+
+---
+
+## 0. Vue d'ensemble de l'arborescence cible
+
+**Mise à jour suite à la discussion sur le nommage** (voir §1.D) : plutôt qu'un unique `solver.py`
+fourre-tout, l'orchestration est scindée par domaine — chaque route de production a son propre
+fichier d'entrée, et la mécanique vraiment partagée (file d'attente, sémaphore, mode exclusif) vit
+dans un fichier neutre séparé, importé par les trois.
+
+**Correction suite à une relecture critique de ce découpage** (voir §1.D/§1.E) : la première version
+de ce plan faisait porter à `solver_orchestration.py` un "registre (moteur, domaine) -> SolverEngine"
+— ce qui l'aurait obligé à importer les instances concrètes de `timefold_engine`/`solverforge_engine`,
+et aurait donc réintroduit exactement la dépendance qu'on vient de sortir de l'ancien `solver.py`.
+Corrigé : `solver_orchestration.py` ne connaît que la variable `SOLVER_ENGINE` (une chaîne, zéro
+import) ; c'est chaque fichier de domaine qui construit son propre petit registre et résout
+l'instance `SolverEngine` à utiliser, qu'il passe ensuite en paramètre à `_run_solve_phase` —
+injection de dépendance, jamais un lookup fait par l'orchestrateur lui-même.
+
+```
+backend/app/solver/
+├── solver_orchestration.py         # NOUVEAU — 100% générique, ne connaît NI un domaine NI un moteur
+│                                    # précis : SolverState, sémaphore, file d'attente, mode exclusif,
+│                                    # _run_job/_run_job_phases/_run_solve_phase (reçoit un SolverEngine
+│                                    # déjà résolu en paramètre), variable SOLVER_ENGINE (chaîne brute,
+│                                    # aucun import de timefold_engine/solverforge_engine)
+├── engine_protocol.py               # NOUVEAU — contrat SolverEngine (build_problem/run_solve/write_back
+│                                    # + explain/compute_heatmap optionnels — PAS get_solver_factory,
+│                                    # une optimisation propre à Timefold, retirée du contrat),
+│                                    # TerminationPolicy (budget de résolution neutre, zéro type
+│                                    # Timefold), + resolve_engine(), petit helper partagé pour éviter
+│                                    # de dupliquer la gestion d'erreur "moteur pas encore implémenté"
+│                                    # dans les 3 fichiers ci-dessous
+├── course_placement_solver.py       # Point d'entrée POST /course-placement — ex-solver.py, partie
+│                                    # restante : start_course_placement_async, explain_timetable_score,
+│                                    # calculate_course_heatmap, + SON PROPRE registre {"timefold": ...,
+│                                    # "solverforge": ...} pour CE domaine (résolu via resolve_engine())
+├── classroom_assignment_solver.py   # NOUVEAU — point d'entrée POST /classroom-assignment :
+│                                    # start_classroom_assignment_async, déplacé depuis l'ancien
+│                                    # solver.py, + SON PROPRE registre pour ce domaine (symétrique au
+│                                    # précédent, aucun des deux n'importe l'autre)
+├── optimize_pipeline_solver.py      # NOUVEAU — point d'entrée POST /optimize : start_optimize_pipeline_async
+│                                    # + _reset_classroom_requirements_to_groups (voir §1.D, pourquoi un
+│                                    # 3e fichier plutôt que de le rattacher à l'un des deux domaines) ;
+│                                    # construit SES PROPRES registres pour les deux domaines (ne
+│                                    # réutilise pas ceux des deux fichiers ci-dessus — les 3 fichiers
+│                                    # restent des pairs, aucun n'importe un autre)
+├── teacher_assignment_solver.py     # Ex-teacher_assignment.py (renommage pur) — algorithme autonome,
+│                                    # aucun lien avec solver_orchestration.py (voir §20 architecture.md ;
+│                                    # voir aussi la remarque hors-scope en Annexe, point 4)
+├── course_placement_common.py       # NOUVEAU (Phase 2, §2.1) — collecte neutre, engine-agnostic,
+│                                    # partagée par les DEUX adaptateurs COURSE_PLACEMENT : dataclasses
+│                                    # neutres (TeacherData, CourseData, ...) + gather_course_placement_data(),
+│                                    # ex-contenu de _build_course_placement_problem (sans sa conversion
+│                                    # finale Timefold, qui reste dans chaque adaptateur)
+├── classroom_assignment_common.py   # NOUVEAU (Phase 2, §2.1) — idem pour CLASSROOM_ASSIGNMENT,
+│                                    # couvre toute la collecte (pas seulement _effective_timeslot_and_fields/
+│                                    # _effective_headcount, anticipées dès §1.1)
+├── timefold_engine/
+│   ├── __init__.py
+│   ├── constraints.py              # Déplacé tel quel (COURSE_PLACEMENT)
+│   ├── room_constraints.py         # Déplacé tel quel (CLASSROOM_ASSIGNMENT)
+│   ├── course_placement_adapter.py # Ex-timefold_solver_adapter.py — appelle
+│   │                                # course_placement_common.gather_course_placement_data() puis
+│   │                                # convertit (mapping mécanique) vers PlanningCourse/PlanningTimetable ;
+│   │                                # + _get_solver_factory, _write_back_course_placement,
+│   │                                # _course_placement_termination_config, explain_timetable_score,
+│   │                                # calculate_course_heatmap (logique réelle)
+│   ├── classroom_assignment_adapter.py  # Ex-room_solver.py (voir §1.1), puis room_solver_adapter.py
+│   │                                      # — appelle classroom_assignment_common.gather_...() puis
+│   │                                      # convertit vers PlanningRoomAssignment/PlanningRoomTimetable
+│   └── java_heatmap_hook/          # Ex-experimental_java_heatmap/ (voir §1.2, tranché)
+│       ├── README.md
+│       ├── heatmap_proxy.py
+│       ├── pom.xml
+│       └── src/...
+└── solverforge_engine/
+    ├── __init__.py
+    ├── course_placement_adapter.py       # NOUVEAU (Phase 2) — même nom de fichier que côté
+    │                                      # timefold_engine/ (le moteur se lit dans le dossier, jamais
+    │                                      # répété dans le nom) : appelle la MÊME
+    │                                      # course_placement_common.gather_course_placement_data() que
+    │                                      # l'adaptateur Timefold (zéro duplication de lecture
+    │                                      # SQLAlchemy), convertit vers le format Rust (PyO3) + l'instance
+    │                                      # SOLVERFORGE_COURSE_PLACEMENT du contrat SolverEngine
+    ├── classroom_assignment_adapter.py   # NOUVEAU (Phase 2) — idem, même nom que côté timefold_engine/,
+    │                                      # appelle classroom_assignment_common.gather_...() ;
+    │                                      # SOLVERFORGE_CLASSROOM_ASSIGNMENT
+    └── rust/                             # NOUVEAU (Phase 2) — workspace Cargo (voir §2.3, pourquoi ce
+                                           # dossier n'a pas et n'a pas besoin d'équivalent Timefold)
+        ├── klepsydrix_solver_core/
+        │   └── src/
+        │       ├── course_placement/      # miroir de timefold_engine/constraints.py
+        │       │   ├── domain.rs
+        │       │   └── constraints.rs
+        │       └── classroom_assignment/  # miroir de timefold_engine/room_constraints.py
+        │           ├── domain.rs
+        │           └── constraints.rs
+        ├── klepsydrix_solver_py/
+        │   └── src/
+        │       ├── course_placement.rs      # #[pyfunction] appelées par course_placement_adapter.py
+        │       └── classroom_assignment.rs  # #[pyfunction] appelées par classroom_assignment_adapter.py
+        └── klepsydrix_solver_wasm/     # squelette vide, voir §2.3 — pas de découpage par domaine
+                                         # tant que son contenu réel n'existe pas
+```
+
+**Note de cohérence** (question posée explicitement : pourquoi `timefold_engine/` et
+`solverforge_engine/` n'avaient pas la même structure) : le découpage par domaine
+(`COURSE_PLACEMENT`/`CLASSROOM_ASSIGNMENT`) doit se refléter des DEUX côtés, puisque c'est la même
+responsabilité réelle dans les deux moteurs — une version précédente de cette arborescence ne
+l'appliquait qu'à `timefold_engine/`, oubli corrigé ci-dessus (détail en §2.1/§2.2, Annexe point 7).
+En revanche, deux asymétries restent volontaires, pas des oublis : le dossier `rust/` à 3 crates n'a
+pas de pendant Timefold (besoin propre à SolverForge : une seule source compilée vers deux cibles,
+serveur et navigateur — Timefold n'a pas cette contrainte), et `java_heatmap_hook/` n'a pas de pendant
+SolverForge (c'est une rustine Timefold/JPype vouée à disparaître, pas à être reproduite — voir §1.2).
+
+**Renommage final des 4 fichiers adaptateurs** (Annexe, point 8) : le nom du moteur était redondant
+avec le nom du dossier qui le contient (`timefold_engine/`, `solverforge_engine/`) — supprimé des
+noms de fichiers eux-mêmes. Les deux dossiers portent désormais exactement les deux mêmes noms de
+fichier (`course_placement_adapter.py`, `classroom_assignment_adapter.py`), le préfixe `room_`
+disparaît complètement (y compris pour l'ex-`room_solver_adapter.py`, décision prise d'aller jusqu'au
+bout de la cohérence plutôt que de garder cet alias historique court).
+
+---
+
+## Décisions préalables à trancher avant de commencer (bloquantes)
+
+*(Renommé sans numéro — "## 1." entrait en collision visuelle avec les sous-sections `1.A`-`1.H` de
+la `## Phase 1` plus loin, malgré des schémas de numérotation différents. Les renvois `§1.1`/`§1.2`
+ci-dessous restent inchangés.)*
+
+### 1.1 `room_solver.py` — son lien réel avec `solver.py`, et où il doit aller
+
+**Ce que j'ai vérifié dans le code** (pas une supposition) :
+
+- `room_solver.py` n'est **pas** un second mécanisme d'orchestration concurrent de `solver.py`. C'est
+  l'équivalent, pour le domaine `CLASSROOM_ASSIGNMENT`, de ce que `_build_course_placement_problem`/
+  `_get_solver_factory`/`_write_back_course_placement` sont pour `COURSE_PLACEMENT` dans `solver.py`.
+  Même répartition que `constraints.py`/`room_constraints.py` : deux domaines Timefold distincts,
+  deux `SolverFactory` distincts (`_SOLVER_FACTORY_CACHE` vs `_ROOM_SOLVER_FACTORY_CACHE`), mais
+  **une seule machine d'orchestration générique** (`_run_job` → `_run_job_phases` → `_run_solve_phase`
+  dans `solver.py`).
+- Le lien concret : `solver.py::start_classroom_assignment_async` et
+  `solver.py::start_optimize_pipeline_async` font un **import tardif** (`from
+  backend.app.solver.room_solver import _build_classroom_assignment_problem,
+  _get_classroom_assignment_solver_factory, _write_back_classroom_assignment`) puis injectent ces
+  trois fonctions comme `build_fn`/`solver_factory_fn`/`write_back_fn` dans le dict `phases` que
+  `_run_solve_phase` exécute génériquement. `room_solver.py` ne gère ni sémaphore, ni file d'attente,
+  ni mode exclusif, ni thread — il le dit lui-même explicitement dans le docstring de
+  `solve_classroom_assignment` (sa fonction `solve_classroom_assignment` est un point d'entrée de test
+  autonome, **jamais appelé par l'orchestration de production**, qui réutilise les 3 briques séparément).
+
+**Correction après relecture ligne par ligne — le fichier n'est pas 100% Timefold, mais sa majorité
+l'est, et c'est ce qui compte pour la décision de placement.** Détail des 6 fonctions du fichier :
+
+| Fonction | Dépendance Timefold ? |
+|---|---|
+| `_get_classroom_assignment_solver_factory` | **Oui** — `SolverFactory.create(...)`, `ScoreDirectorFactoryConfig` |
+| `_effective_timeslot_and_fields` | **Non** — uniquement SQLAlchemy (`Course`, `Timeslot`), zéro import Timefold |
+| `_effective_headcount` | **Non** — Python pur sur `Course.divisions`/`.groups`, zéro import Timefold |
+| `_build_classroom_assignment_problem` | **Oui** — son type de retour (`PlanningRoomTimetable`) et son contenu (`PlanningRoomAssignment`, `PlanningFixedRoomBooking`, `PlanningClassroom`, `PlanningPreference`) sont des classes Timefold annotées importées de `room_constraints.py`/`constraints.py` |
+| `_write_back_classroom_assignment` | **Oui** — itère `solution.assignments` et lit `assignment.classroom`, une forme de solution propre à Timefold |
+| `solve_classroom_assignment` | **Oui** — appelle `solver_factory.build_solver(...)`/`solver.solve(problem)` directement |
+
+Donc : **2 fonctions sur 6** (`_effective_timeslot_and_fields`, `_effective_headcount` — environ 35
+lignes sur 291) sont réellement génériques, au sens où n'importe quel moteur devra un jour calculer
+"le créneau effectif d'un cours" ou "son effectif", indépendamment de la techno de résolution. Les 4
+autres (l'écrasante majorité, y compris les deux fonctions qui font le gros du travail —
+`_build_classroom_assignment_problem` et `_get_classroom_assignment_solver_factory`) sont
+spécifiques Timefold pour exactement la même raison que `_build_course_placement_problem` dans
+`solver.py` (§1.D) : leur type de sortie EST un objet Timefold, pas un DTO neutre.
+
+**Pourquoi je ne recommande quand même pas de le laisser au niveau de `solver/`** : la règle que la
+demande initiale applique à `solver.py` lui-même ("sortir tout ce qui est spécifique Timefold")
+doit s'appliquer de façon symétrique à son équivalent pour le second domaine, sinon on obtient une
+architecture incohérente où `solver.py` est nettoyé mais un fichier voisin au même niveau continue
+d'importer `timefold.solver.SolverFactory` directement — un lecteur qui ouvre `solver/` s'attendrait
+alors à ce que tout fichier à ce niveau soit engine-agnostic, ce qui serait faux pour celui-ci.
+
+**Décision affinée** :
+- Les 4 fonctions Timefold-dépendantes partent dans `timefold_engine/classroom_assignment_adapter.py`
+  (ex-`room_solver_adapter.py` — voir le renommage final en §0).
+- Les 2 fonctions génériques (`_effective_timeslot_and_fields`, `_effective_headcount`) : je recommande
+  de les laisser **avec le reste, dans `classroom_assignment_adapter.py`** pour l'instant plutôt que de créer
+  tout de suite un module partagé séparé — elles sont privées (préfixe `_`), n'ont aujourd'hui qu'un
+  seul appelant, et les extraire maintenant créerait un fichier de ~35 lignes pour un seul
+  consommateur (abstraction prématurée). **Mais** : à noter explicitement comme candidates à extraire
+  vers un module commun (ex. `backend/app/solver/classroom_assignment_common.py`) **dès que la Phase 2
+  écrira `_build_classroom_assignment_problem` côté SolverForge** et aura réellement besoin de les
+  réutiliser — pas avant. Ce repère est ajouté dans la section Phase 2 (§2.1) pour ne pas se perdre
+  d'ici là.
+
+### 1.2 Où va `experimental_java_heatmap` ? — tranché : `timefold_engine/`
+
+**Confirmé.** Ce dossier va dans `timefold_engine/`, pas dans `solverforge_engine/` comme le disait
+la consigne initiale. Rappel du raisonnement, vérifié dans le code (`heatmap_proxy.py`) :
+
+- `calculate_heatmap_java(problem, solver_factory, course_id)` reçoit en paramètre un
+  `solver_factory` qui est un objet **Timefold** (`solver_factory._delegate.getScoreDirectorFactory()`).
+  Il utilise `jpype`, `_jpyinterpreter.convert_to_java_python_like_object` (un détail d'implémentation
+  du pont Python/Java de Timefold) et appelle une classe Java (`HeatmapEvaluator`) qui elle-même
+  dépend de `timefold-solver-core` en Maven (`pom.xml`). **Rien ici n'est "SolverForge"** — "Java" et
+  "Rust/SolverForge" sont deux technologies de contournement différentes, pas la même lignée.
+- Si on le place quand même dans `solverforge_engine/`, ce dossier dépendrait en réalité de
+  `timefold_engine` (pour obtenir un `solver_factory` Timefold) — ce qui casse l'objectif central de
+  la Phase 1 : pouvoir basculer d'un moteur à l'autre via **une seule variable**, chaque moteur étant
+  autonome. Un `solverforge_engine` qui importe secrètement du Timefold ne serait plus un moteur
+  interchangeable.
+- Le but affiché de la Phase 2 (porter `constraints.py`/`room_constraints.py` en Rust) est justement
+  de supprimer à terme le besoin de ce hook Java (cf. `idees_optimisation_multi_etablissement.md` et
+  la discussion Gemini : "la heatmap calculée en Java" est documentée comme une étape *antérieure* à
+  la piste Rust, pas une brique du moteur Rust lui-même).
+
+**Action proposée** : déplacer `experimental_java_heatmap/` → `timefold_engine/java_heatmap_hook/`
+(nom qui clarifie qu'il s'agit d'un hook ponctuel, pas d'un "moteur" à part entière). Le dossier
+`solverforge_engine/` ne contiendra, dès la Phase 2, que du code réellement SolverForge/Rust. Quand
+la Phase 2 aura porté `calculate_course_heatmap` en Rust natif (évoqué dans la discussion Gemini :
+remplacer le hook Java par `solverforge::analyze`), ce hook Java deviendra obsolète et pourra être
+supprimé — pas migré une seconde fois.
+
+
+---
+
+## Phase 0 — Vérifier que la couverture de test est réellement couvrante, AVANT toute modification
+
+**Avant même de créer les sous-dossiers de la Phase 1 (1.A)** : toute la méthode de ce plan — la
+vérification "zéro régression" de la Phase 1 (§1.G) ET la vérification de parité Python/Rust de la
+Phase 2 (§2.2) — repose sur une seule hypothèse : que la suite `test_solver.py` exerce *réellement*
+tout ce qui compte. Si une branche de `constraints.py`/`room_constraints.py` n'est couverte par
+aucun test aujourd'hui, ni "les tests passent toujours" (Phase 1) ni la comparaison différentielle
+Python/Rust (Phase 2) ne la vérifieront jamais — le trou reste invisible des deux côtés. Mieux vaut
+le découvrir maintenant, avant de toucher à un seul fichier, que pendant ou après le portage Rust.
+
+1. **Mesurer précisément, fichier par fichier** : `pytest --cov=backend.app.solver.constraints
+   --cov=backend.app.solver.room_constraints --cov=backend.app.solver.solver
+   --cov=backend.app.solver.room_solver --cov-report=term-missing backend/tests/` — un rapport
+   ligne par ligne des branches non couvertes pour exactement les 4 fichiers que la Phase 1
+   déplace/scinde. Architecture.md §9.D donne déjà un pourcentage global (98%/79%) mais un
+   pourcentage seul ne dit pas si les 2% restants sont anodins ou critiques — d'où l'étape suivante.
+2. **Trier les lignes non couvertes, pas les ignorer** : pour chaque ligne manquante dans
+   `constraints.py`/`room_constraints.py` (priorité la plus haute : ce sont les fichiers portés en
+   Rust en Phase 2, donc ceux dont la "complétude" de test conditionne directement la qualité de la
+   vérification de parité) :
+   - **Code défensif réellement inatteignable** (un `except` qui protège un état jamais produit par
+     construction) : laissé non couvert, mais **documenté explicitement comme tel** — une décision
+     assumée, pas un oubli silencieux.
+   - **Vraie logique métier non testée** (une contrainte, une branche de règle, un cas limite) :
+     un test dédié est écrit **maintenant**, avant la moindre étape de la Phase 1, dans le même
+     style que les tests "matrice" déjà en place (scénario isolé, assertion sur le delta de score
+     hard/soft attendu).
+3. **Même triage pour `solver.py`/`room_solver.py`** (priorité moindre : ces fichiers ne sont pas
+   portés en Rust, seulement scindés en Phase 1 — l'enjeu est la sécurité du refactor lui-même, pas
+   la parité entre moteurs), avant de les scinder en §1.D.
+4. **Condition de passage** : la Phase 1 ne démarre (1.A) qu'une fois ce triage terminé pour les 4
+   fichiers — pas une couverture à 100% à tout prix, mais zéro ligne non couverte *sans explication
+   écrite* de pourquoi elle ne l'est pas.
+
+---
+
+## Phase 1 — Préparer l'architecture multi-engine
+
+**Objectif** : réorganisation pure (aucun changement de comportement), avec un point de bascule
+explicite entre moteurs. Tout doit fonctionner **identiquement** à l'état actuel une fois la phase
+terminée — c'est un refactor, pas une évolution fonctionnelle.
+
+### 1.A — Créer les sous-dossiers
+
+- `backend/app/solver/timefold_engine/__init__.py` — **vide**, tranché : aucun consommateur n'importe
+  `from backend.app.solver.timefold_engine import X`, tous les imports visent le sous-module précis
+  (`timefold_engine.course_placement_adapter`, `timefold_engine.constraints`...) — aucun ré-export de
+  package n'est donc nécessaire.
+- `backend/app/solver/solverforge_engine/__init__.py` (vide pour l'instant — contenu réel en Phase 2,
+  même raisonnement)
+
+### 1.B — Déplacer `experimental_java_heatmap/` → `timefold_engine/java_heatmap_hook/`
+
+Modifications nécessaires pour que ça continue de fonctionner :
+1. Déplacer tout le dossier (`heatmap_proxy.py`, `pom.xml`, `src/`, `target/`, `README.md`,
+   `test_compare.py`, `test_java_heatmap.py`, `test_python_incremental.py`, `apache-maven-3.9.6*`).
+2. `pom.xml` ne référence aucun chemin relatif au dépôt (vérifié — seulement des coordonnées Maven
+   `groupId`/`artifactId`/dépendances), donc **aucune modification nécessaire côté Maven**.
+3. Le JAR compilé est copié vers `backend/.venv/.../timefold/solver/jars/heatmap-1.0-SNAPSHOT.jar` —
+   chemin absolu dans le venv, indépendant de l'emplacement du dossier source. Pas de changement.
+4. Mettre à jour l'import dans l'adapter Timefold (ex-`calculate_course_heatmap`, voir 1.D) :
+   `from backend.app.solver.timefold_engine.java_heatmap_hook.heatmap_proxy import
+   calculate_heatmap_java` — et corriger le `sys.path.append` qui calcule actuellement la racine du
+   dépôt depuis `__file__` (toujours valide, mais vérifier que la profondeur de remontée de dossiers
+   est inchangée après le déplacement, sinon l'ajuster).
+5. Mettre à jour les 3 fichiers de test internes au module
+   (`test_java_heatmap.py`/`test_python_incremental.py`/`test_compare.py`) : leurs imports
+   `from backend.app.solver.solver import _build_planning_problem, _get_solver_factory` sont déjà
+   **cassés aujourd'hui** (`_build_planning_problem` n'existe plus, remplacé par
+   `_build_course_placement_problem` — legacy non nettoyé). Profiter de ce déplacement pour les
+   corriger vers les nouveaux noms/emplacements (`timefold_engine/course_placement_adapter.py`).
+6. Mettre à jour le README du module (chemins d'exemple `cd backend/experimental_java_heatmap` →
+   `cd backend/app/solver/timefold_engine/java_heatmap_hook`) et les deux renvois croisés dans
+   `architecture.md` (§13.A/C) et dans `idees_optimisation_multi_etablissement.md` qui le citent par
+   son ancien chemin.
+7. `.gitignore` : vérifier qu'aucune règle n'est ancrée sur l'ancien chemin exact (recherche faite :
+   aucune occurrence du chemin dans `.gitignore`/scripts — confirmé, rien à faire ici).
+
+### 1.C — Déplacer `constraints.py` et `room_constraints.py` dans `timefold_engine/`
+
+- `backend/app/solver/constraints.py` → `backend/app/solver/timefold_engine/constraints.py`
+- `backend/app/solver/room_constraints.py` → `backend/app/solver/timefold_engine/room_constraints.py`
+  (son import interne `from backend.app.solver.constraints import (...)` devient
+  `from backend.app.solver.timefold_engine.constraints import (...)`)
+- `backend/app/solver/room_solver.py` → `backend/app/solver/timefold_engine/classroom_assignment_adapter.py`
+  (voir décision §1.1, nom final tranché en §0)
+
+### 1.D — Scinder `solver.py` : orchestration partagée + un fichier par route de production
+
+**Constat qui a changé cette sous-étape** : `solver.py` n'est pas le point d'entrée de
+`COURSE_PLACEMENT` seul — il héberge aujourd'hui les 3 fonctions `start_*_async` des 3 routes de
+production (`/course-placement`, `/classroom-assignment`, `/optimize`), plus `SolverState`/le
+sémaphore/la file (génériques aux deux domaines). `room_solver.py`, lui, n'a **aucun** point
+d'entrée de production propre (sa seule fonction appelable directement,
+`solve_classroom_assignment`, est explicitement réservée aux tests). Pour que chaque route de
+production ait effectivement son propre fichier nommé sans équivoque, l'ancien `solver.py` est
+scindé en 4 fichiers :
+
+**1. `solver_orchestration.py`** (NOUVEAU, 100% générique — ne connaît ni domaine ni moteur, et
+n'importe jamais `timefold_engine`/`solverforge_engine`) :
+- `_PerDbSolverState`, `_SOLVE_SEMAPHORE`, `SolverState` (tout son contenu — zéro dépendance
+  Timefold aujourd'hui, vérifié)
+- `_run_job`, `_run_job_phases` (déjà génériques dans leur forme actuelle)
+- `_run_solve_phase` — **devient** générique grâce au contrat `SolverEngine` (§1.E) : son corps
+  n'appelle plus directement `solver_factory.build_solver(...)`/`solver.solve(...)` mais
+  `engine.run_solve(problem, policy, on_progress)` — `policy` un `TerminationPolicy` neutre (voir
+  §1.E, correction : jamais un objet Timefold construit hors d'un `run_solve`). Point important,
+  corrigé après relecture critique : `engine` n'est **jamais résolu par ce fichier lui-même** — c'est
+  un paramètre que `_run_solve_phase` reçoit tel quel, déjà choisi par l'appelant (voir ci-dessous).
+  Exactement le même principe que `build_fn`/`write_back_fn`, déjà passés en paramètres aujourd'hui.
+  Notez l'absence de `factory` dans cette signature (contrairement à une version précédente de ce
+  plan) — voir §1.E, deuxième correction : la construction/mise en cache d'une "factory" est un
+  détail propre à Timefold, sorti du contrat lui aussi.
+- `SOLVER_ENGINE` : une simple variable chaîne (`"timefold"`/`"solverforge"`), sans registre
+  attaché — voir §1.E pour pourquoi le registre n'est délibérément PAS ici
+
+**2. `course_placement_solver.py`** (point d'entrée `POST /course-placement`) :
+- `start_course_placement_async` (déplacé tel quel depuis `solver.py`) : construit son propre petit
+  registre `{"timefold": TIMEFOLD_COURSE_PLACEMENT, "solverforge": SOLVERFORGE_COURSE_PLACEMENT}`
+  (import des deux adaptateurs concrets), résout l'instance via
+  `engine_protocol.resolve_engine(registry, solver_orchestration.SOLVER_ENGINE)`, construit
+  directement un `TerminationPolicy(best_score_feasible=True,
+  spent_limit_seconds=settings.SOLVER_COURSE_PLACEMENT_CEILING_SECONDS)` (dataclass neutre, zéro
+  import Timefold — voir §1.E, correction du budget de résolution) puis passe les deux en paramètre
+  à `_run_solve_phase`
+- `explain_timetable_score`, `calculate_course_heatmap` — restent ici en tant que façades fines qui
+  réutilisent CE MÊME registre (`engine.explain(...)`/`engine.compute_heatmap(...)`, voir l'extension
+  du contrat en §1.E) plutôt qu'une branche `if/else` séparée sur le nom du moteur : conceptuellement
+  ce sont des opérations du domaine COURSE_PLACEMENT (lecture de score/heatmap sur CE domaine
+  précis), pas des mécaniques génériques — leur bonne place est le fichier du domaine qu'elles
+  concernent, pas `solver_orchestration.py`
+
+**3. `classroom_assignment_solver.py`** (NOUVEAU, point d'entrée `POST /classroom-assignment`) :
+- `start_classroom_assignment_async` (déplacé depuis `solver.py` — PAS depuis `room_solver.py`,
+  qui ne l'a jamais contenu) : construit son propre registre `{"timefold":
+  TIMEFOLD_CLASSROOM_ASSIGNMENT, "solverforge": SOLVERFORGE_CLASSROOM_ASSIGNMENT}`, symétrique au
+  précédent mais totalement indépendant — ce fichier n'importe jamais `course_placement_solver.py`
+  ni l'inverse (les 3 fichiers de la Phase 1 restent des pairs, jamais une hiérarchie entre eux) ;
+  construit directement `TerminationPolicy(best_score_feasible=False,
+  spent_limit_seconds=settings.SOLVER_TIME_LIMIT_SECONDS,
+  unimproved_spent_limit_seconds=settings.SOLVER_UNIMPROVED_TIME_LIMIT_SECONDS)` — le même type
+  neutre que `course_placement_solver.py`, `TerminationPolicy` n'ayant rien de spécifique à un
+  domaine
+
+**4. `optimize_pipeline_solver.py`** (NOUVEAU, point d'entrée `POST /optimize`) :
+- `start_optimize_pipeline_async` et `_reset_classroom_requirements_to_groups`
+- **Pourquoi un 3ᵉ fichier dédié plutôt que de le rattacher à `course_placement_solver.py` ou
+  `classroom_assignment_solver.py`** : cette route orchestre littéralement les DEUX domaines l'un
+  après l'autre dans une seule fenêtre de mode exclusif (phase 1 = COURSE_PLACEMENT, phase 2
+  optionnelle = CLASSROOM_ASSIGNMENT, avec une mutation intermédiaire qui n'appartient à aucun des
+  deux). La rattacher à l'un des deux fichiers de domaine serait arbitraire et donnerait à ce
+  fichier une responsabilité qu'il n'a pas exclusivement (exactement le défaut qu'on corrige en
+  sortant cette route de `solver.py`). Elle correspond à une route HTTP réelle et distincte
+  (`POST /optimize`) — lui donner son propre fichier d'entrée, au même titre que les deux autres
+  routes, est la lecture la plus honnête de la structure réelle.
+- Construit **ses propres** registres pour les deux domaines (import direct depuis
+  `timefold_engine/course_placement_adapter.py` et `timefold_engine/classroom_assignment_adapter.py`,
+  pas via `course_placement_solver.py`/`classroom_assignment_solver.py`) — même raison que ci-dessus :
+  pas de dépendance entre les 3 fichiers d'entrée, chacun assemble ce dont il a besoin directement
+  depuis les adaptateurs de moteur. Construit aussi ses propres `TerminationPolicy` pour chaque
+  phase (phase 1 : `best_score_feasible=False`, bornes `max_compute_seconds`/
+  `max_no_progress_seconds` reçues en paramètre ; phase 2 : mêmes bornes que
+  `classroom_assignment_solver.py`) — toujours la dataclass neutre, jamais un objet Timefold
+  construit en dehors d'un `run_solve`.
+
+**Pourquoi 3 catégories de fichiers distinctes (`solver_orchestration.py` / `engine_protocol.py` /
+les `*_solver.py`) plutôt que de tout regrouper** : chacune répond à une question différente, qui ne
+se recouvre avec aucune autre — *"comment une résolution tourne-t-elle (thread, file, verrou) ?"*
+(`solver_orchestration.py`), *"que doit exposer un moteur pour être branchable ?"*
+(`engine_protocol.py`, un contrat statique, sans aucun comportement), et *"que fait CETTE route HTTP
+précise ?"* (un fichier par route). Les regrouper masquerait ces trois responsabilités derrière un
+seul gros fichier — exactement le défaut qu'on corrige en sortant de l'ancien `solver.py`.
+
+**Ce qui part dans `timefold_engine/course_placement_adapter.py`** (ex-`timefold_solver_adapter.py` —
+inchangé dans son contenu par rapport à la version précédente de ce plan, seul le nom du fichier et
+l'emplacement du fichier appelant changent) :
+- `_get_solver_factory` / `_SOLVER_FACTORY_CACHE` (COURSE_PLACEMENT) — **changement de rôle après
+  correction (voir §1.E, 2ᵉ correction)** : n'est plus exposée comme membre du contrat `SolverEngine`
+  (`get_solver_factory` retiré). Devient un détail d'implémentation purement interne, appelé
+  directement par `run_solve`/`explain_timetable_score`/`calculate_course_heatmap` ci-dessous — qui
+  vivent tous dans ce même fichier, donc n'ont besoin d'aucun paramètre externe pour y accéder.
+- `_build_course_placement_problem` (construit des `PlanningCourse`/`PlanningTimetable` — types
+  Timefold, donc spécifique par construction)
+- `_write_back_course_placement`
+- `_course_placement_termination_config` (utilise `TerminationConfig`/`Duration`/
+  `TerminationCompositionStyle`, types Timefold) — **changement de rôle après correction (voir
+  §1.E)** : n'est plus appelée depuis `course_placement_solver.py`/`optimize_pipeline_solver.py` (ces
+  deux fichiers construisent directement un `TerminationPolicy` neutre, zéro import Timefold).
+  Devient un détail d'implémentation interne à `run_solve` : traduit le `TerminationPolicy` reçu en
+  paramètre vers la structure `TerminationConfig`/`SolverConfigOverride` que `build_solver(...)`
+  exige — reprend exactement l'ancienne logique (composition `OR` quand `best_score_feasible=True`),
+  simplement appelée depuis l'intérieur de l'adaptateur plutôt que depuis l'extérieur
+- Le corps réel de `run_solve` (ce que fait aujourd'hui `_run_solve_phase` : `build_solver(...)` +
+  `add_event_listener(...)` + `solve(problem)`) — exposé comme implémentation concrète du contrat
+  `SolverEngine.run_solve`, voir §1.E ; appelle lui-même `_get_solver_factory()` en interne (plus de
+  paramètre `factory` reçu de l'extérieur), reçoit un `TerminationPolicy` et le traduit en interne
+  via `_course_placement_termination_config` ci-dessus avant d'appeler `build_solver(...)`
+- `explain_timetable_score`/`calculate_course_heatmap` : leur logique réelle (appel
+  `SolutionManager`/hook Java) reste ici ; `course_placement_solver.py` n'en garde qu'une façade
+
+⚠️ **Point d'attention concret, inchangé** : `_build_course_placement_problem` n'est pas *seulement*
+de la construction Timefold — c'est surtout 300+ lignes de lecture SQLAlchemy généraliste (profs,
+divisions, préférences, contraintes réglementaires, cours composés, `week_type`...) qui ne
+deviennent "Timefold" qu'au moment de l'instanciation finale (`PlanningCourse(...)`,
+`PlanningTimetable(...)`). Ne pas essayer de scinder cette fonction en "générique" + "Timefold" dans
+cette phase (ce serait une refonte fonctionnelle risquée, hors scope). La fonction part **en bloc**
+dans l'adapter Timefold ; sa vraie généricité (produire un DTO neutre réutilisable par SolverForge)
+est une question de Phase 2, pas de Phase 1 (voir §2.1).
+
+### 1.E — Interface commune minimale (`engine_protocol.py`) + variable de choix du moteur
+
+Pour que `solver_orchestration.py` reste générique sans connaître de type concret, définir un
+contrat Python minimal (un `Protocol`/dataclass de fonctions, pas une hiérarchie de classes —
+cohérent avec le style fonctionnel déjà en place dans ce code) :
+
+```python
+# backend/app/solver/engine_protocol.py
+from dataclasses import dataclass
+from typing import Callable, Any, Optional
+
+@dataclass(frozen=True)
+class TerminationPolicy:
+    """Représentation neutre du budget de résolution — zéro type Timefold. Les 3 paramètres déjà
+    génériques de l'actuel `_course_placement_termination_config` (best_score_feasible, spent_limit,
+    unimproved_spent_limit), juste plus habillés en objet Timefold (TerminationConfig/Duration/
+    TerminationCompositionStyle). Construite directement par les fichiers d'entrée (*_solver.py),
+    sans import Timefold — chaque run_solve la traduit en interne vers son propre mécanisme."""
+    spent_limit_seconds: int
+    best_score_feasible: bool = False
+    unimproved_spent_limit_seconds: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class SolverEngine:
+    """Les 3 points que _run_solve_phase a besoin d'appeler, indépendamment du moteur et du domaine.
+    Pas de get_solver_factory ici (voir plus bas, pourquoi) : chaque implémentation de run_solve/
+    explain/compute_heatmap gère en interne le détail de construction de son propre moteur, s'il y
+    en a un. explain/compute_heatmap sont optionnels (None par défaut) : seul le domaine
+    COURSE_PLACEMENT en a besoin aujourd'hui — CLASSROOM_ASSIGNMENT n'a ni explication de score ni
+    heatmap exposées."""
+    build_problem: Callable[..., Any]
+    run_solve: Callable[[Any, TerminationPolicy, Callable], Any]  # (problem, policy, on_progress) -> solution
+    write_back: Callable[..., None]
+    explain: Optional[Callable[..., dict]] = None
+    compute_heatmap: Optional[Callable[..., dict]] = None
+
+
+def resolve_engine(registry: dict, engine_name: str) -> SolverEngine:
+    """Résout `engine_name` dans le registre {"timefold": ..., "solverforge": ...} d'un domaine,
+    avec une erreur explicite plutôt qu'un KeyError brut. Petit helper partagé pour éviter de
+    dupliquer ce garde-fou dans chacun des 3 fichiers d'entrée (§1.D), qui construisent chacun
+    leur propre registre plutôt que de passer par un registre central (voir plus bas, pourquoi)."""
+    if engine_name not in registry:
+        raise NotImplementedError(f"Moteur '{engine_name}' non disponible pour ce domaine.")
+    return registry[engine_name]
+```
+
+**Correction d'un oubli signalé en relecture approfondie** : la première version de ce contrat
+laissait passer un `termination_config` de type `Any` — en pratique, un objet `TerminationConfig`
+Timefold, construit par `_course_placement_termination_config` et transmis tel quel à
+`engine.run_solve(...)` **quel que soit le moteur résolu**. Avec `SOLVER_ENGINE="solverforge"`,
+l'adaptateur SolverForge aurait reçu un objet Timefold qu'il ne sait pas interpréter — exactement le
+problème déjà corrigé pour `build_problem` (DTO neutre, §2.1), mais jamais appliqué au budget de
+résolution. Corrigé : `TerminationPolicy` est une dataclass neutre, construite directement par
+`course_placement_solver.py`/`classroom_assignment_solver.py`/`optimize_pipeline_solver.py` (aucun
+import Timefold nécessaire — ce sont 3 valeurs brutes, pas un type Timefold). C'est `run_solve` qui
+la traduit en interne : `timefold_engine/course_placement_adapter.py` la convertit vers
+`TerminationConfig`/`Duration`/`TerminationCompositionStyle` (reprenant exactement la logique
+actuelle de `_course_placement_termination_config`, désormais un détail d'implémentation interne à
+`run_solve`, plus un paramètre construit par l'appelant) ; `solverforge_engine/course_placement_adapter.py`
+la traduit vers son propre mécanisme Rust. Cette même traduction existe aussi côté
+`classroom_assignment_adapter.py` (les deux domaines partagent le même `TerminationPolicy` — rien
+dans son contenu n'est spécifique à un domaine).
+
+**Deuxième correction, même catégorie d'erreur, trouvée en vérifiant une affirmation imprudente**
+("probablement aucun équivalent à cacher", posée sans preuve lors d'une relecture) : `get_solver_factory`
+a été retiré du contrat `SolverEngine` — ce n'était PAS une simple formalité à garder "au cas où",
+c'était le même défaut que celui corrigé pour `termination_config` : une optimisation propre à UN
+seul moteur, exposée comme si elle concernait les deux. Preuve, pas supposition : la discussion
+Gemini déjà lue dans cette conversation précise que côté `solverforge`, *"la liaison aux contraintes
+se fait via l'attribut `#[planning_solution(constraints = "...", solver_toml = "...")]`/`SolverConfig`
+en Rust, avec une logique de compilation/monomorphisation différente de la traduction bytecode
+Python → Java de JPype"*. Autrement dit : la "traduction" équivalente côté SolverForge se fait **à la
+compilation du crate** (`cargo build`/`maturin build`, une fois, quand le `.whl` est produit), jamais
+à l'exécution — alors que `SolverFactory.create()` côté Timefold répète cette traduction **à chaque
+process** via `jpyinterpreter` (~0.6-0.9s, "coût proportionnel à la taille du code", d'où
+`_SOLVER_FACTORY_CACHE`, voir le README du hook Java). Le mécanisme que ce cache amortit n'a donc
+structurellement pas d'équivalent dans un crate Rust compilé ahead-of-time. Exposer
+`get_solver_factory` dans le contrat générique aurait forcé SolverForge à implémenter un point qui
+ne lui sert à rien (au mieux un no-op) pour un concept qui n'est motivé que par l'architecture
+hybride Python/JVM de Timefold — exactement le même type de fuite qu'un `termination_config`
+Timefold-typé dans la signature générique. Corrigé : `_get_solver_factory`/`_SOLVER_FACTORY_CACHE`
+restent des détails internes à `timefold_engine/course_placement_adapter.py`, appelés directement
+par ses propres implémentations de `run_solve`/`explain`/`compute_heatmap` (qui vivent dans le même
+fichier, donc n'ont besoin d'aucun paramètre externe pour y accéder) — jamais exposés comme membre
+du contrat `SolverEngine` lui-même. Nuance qui reste vraie : ça ne garantit pas un coût rigoureusement
+nul au chargement du module Rust (allocation de structures internes, etc.), seulement que ce coût,
+s'il existe, est d'une nature complètement différente (une init de process, pas une traduction
+cross-langage proportionnelle à la taille du code) — et presque certainement négligeable en
+comparaison.
+
+`run_solve` encapsule exactement ce que fait aujourd'hui le corps de `_run_solve_phase`
+(`build_solver` + `add_event_listener` + `solve`) — c'est la SEULE partie qui change vraiment entre
+Timefold et SolverForge (l'API d'exécution elle-même). `timefold_engine/course_placement_adapter.py`
+expose une instance `TIMEFOLD_COURSE_PLACEMENT = SolverEngine(build_problem=..., ..., explain=...,
+compute_heatmap=...)` et une `TIMEFOLD_CLASSROOM_ASSIGNMENT = SolverEngine(...)` (depuis
+`timefold_engine/classroom_assignment_adapter.py`, sans `explain`/`compute_heatmap` — ce domaine
+n'en a pas).
+
+**Pourquoi le registre n'est PAS dans `solver_orchestration.py`** — erreur identifiée après coup
+dans une version précédente de ce plan, à ne pas reproduire : y mettre un registre
+`(SOLVER_ENGINE, domaine) -> SolverEngine` obligerait ce fichier, censé être 100% générique, à
+importer les instances concrètes de `timefold_engine`/`solverforge_engine` — réintroduisant
+exactement la dépendance qu'on vient de sortir de l'ancien `solver.py`. Le code actuel a d'ailleurs
+déjà la bonne forme : `start_classroom_assignment_async` construit lui-même le dict `phases` et
+l'injecte dans `_run_job_phases`/`_run_solve_phase`, qui ne font jamais de lookup — c'est de
+l'injection de dépendance, pas un registre global. Le contrat `SolverEngine` ne change rien à ce
+principe : **chaque fichier de domaine** (`course_placement_solver.py`,
+`classroom_assignment_solver.py`, `optimize_pipeline_solver.py`) construit son propre petit
+registre local et résout l'instance à utiliser via `resolve_engine()` avant de la passer en
+paramètre — jamais `solver_orchestration.py` lui-même.
+
+**Variable de choix du moteur** — nouvel emplacement : `solver_orchestration.py` (plus `solver.py`,
+puisqu'il n'y a plus un seul fichier central ; `solver_orchestration.py` est le seul candidat
+légitime, étant le seul fichier générique consulté par les 3 points d'entrée de production) :
+```python
+# backend/app/solver/solver_orchestration.py
+SOLVER_ENGINE = "timefold"  # "timefold" | "solverforge" — Phase 2 ajoutera la 2e branche
+```
+C'est une donnée brute, rien d'autre — aucun import de `timefold_engine`/`solverforge_engine` dans
+ce fichier, précisément pour que le point ci-dessus reste vrai. Pour l'instant (Phase 1), une seule
+branche existe (`timefold`) dans chacun des registres locaux — ils sont écrits dès maintenant pour
+ne pas re-toucher `_run_job_phases`/`_run_solve_phase` en Phase 2, mais `"solverforge"` lève
+`NotImplementedError` (via `resolve_engine`) jusque-là.
+
+Question de conception à trancher en Phase 1 (pas bloquante, mais à décider) : variable Python en
+dur vs `settings.SOLVER_ENGINE` (pydantic-settings, `instance.yaml`, cohérent avec le reste de la
+config). Recommandation : **variable en dur pour l'instant** (comme demandé), promue en setting
+`instance.yaml` seulement quand la Phase 2 sera assez mature pour qu'un choix à chaud ait un sens —
+éviter d'exposer un réglage qui ne fait rien de différent pour le moment (principe "pas
+d'abstraction prématurée").
+
+### 1.F — Mettre à jour tous les imports existants
+
+Recherche effectuée (liste exhaustive des fichiers qui importent `backend.app.solver.constraints`,
+`room_constraints`, `room_solver`, ou `solver` directement). La scission en 4 fichiers (§1.D)
+change concrètement QUI importe QUOI — table mise à jour en conséquence :
+
+| Fichier | Lignes concernées | Import actuel | Nouvel import |
+|---|---|---|---|
+| `backend/app/api/endpoints.py` | L18-22 | `from backend.app.solver.solver import (start_course_placement_async, start_classroom_assignment_async, SolverState)` | `from backend.app.solver.course_placement_solver import start_course_placement_async` + `from backend.app.solver.classroom_assignment_solver import start_classroom_assignment_async` + `from backend.app.solver.solver_orchestration import SolverState` (3 imports distincts, un par provenance réelle) |
+| `backend/app/api/endpoints.py` | L88 | `from backend.app.solver.solver import explain_timetable_score, calculate_course_heatmap` | `from backend.app.solver.course_placement_solver import explain_timetable_score, calculate_course_heatmap` |
+| `backend/app/models/wizard_classroom_assignment.py` | L66 | `from backend.app.solver.solver import start_classroom_assignment_async` | `from backend.app.solver.classroom_assignment_solver import start_classroom_assignment_async` |
+| `backend/app/models/wizard_optimize_timetable.py` | L76 | `from backend.app.solver.solver import start_optimize_pipeline_async` | `from backend.app.solver.optimize_pipeline_solver import start_optimize_pipeline_async` |
+| `backend/app/models/wizard_course_placement.py` | L50 | `from backend.app.solver.solver import start_course_placement_async` | `from backend.app.solver.course_placement_solver import start_course_placement_async` |
+| `backend/tests/test_api.py` | L48, L60-68 | `import backend.app.solver.solver` puis accès direct à `.SolverState`, `._build_course_placement_problem`, `._get_solver_factory`, `._course_placement_termination_config`, `._write_back_course_placement`, `._run_job_phases` | Éclaté : `backend.app.solver.solver_orchestration` (`SolverState`, `_run_job_phases`) + `backend.app.solver.timefold_engine.course_placement_adapter` (`_build_course_placement_problem`, `_get_solver_factory`, `_write_back_course_placement`) — vérifié ligne par ligne dans le code actuel, ce fichier est le plus impacté par la scission. `._course_placement_termination_config` n'est plus appelée depuis ce fichier (§1.E, correction `TerminationPolicy`) : le test construit directement `engine_protocol.TerminationPolicy(best_score_feasible=True, spent_limit_seconds=...)` à la place |
+| `backend/tests/test_solver.py` | ~35 occurrences réparties sur 3360 lignes | `from backend.app.solver.solver import ...` / `.constraints` / `.room_constraints` / `.room_solver` | Selon le symbole : `course_placement_solver`/`classroom_assignment_solver`/`optimize_pipeline_solver`/`solver_orchestration` pour ce qui vient de l'ex-`solver.py` ; `timefold_engine.constraints`/`timefold_engine.room_constraints`/`timefold_engine.classroom_assignment_adapter` pour le reste — voir décision de compatibilité ci-dessous |
+| `backend/app/solver/room_constraints.py` (devenu `timefold_engine/room_constraints.py`) | L32 | Import interne vers `constraints.py` | Chemin relatif au nouveau dossier |
+
+**Décision de compatibilité pour `test_solver.py`/`test_api.py`** : plutôt que de réécrire ~40 lignes
+d'import dispersées sur plus de 3600 lignes cumulées (risque d'erreur élevé, "ultra méthodique"
+demandé), deux options :
+- **Option A (recommandée)** : `course_placement_solver.py` ré-exporte explicitement les symboles
+  Timefold historiquement publics que les tests importaient depuis l'ancien `solver.py`
+  (`_build_course_placement_problem`, `_get_solver_factory`, `_write_back_course_placement` —
+  `_course_placement_termination_config` n'en fait plus partie, devenue un détail interne à
+  `run_solve`, voir §1.E) — ce sont par construction des points d'entrée de l'adapter actif
+  (`SOLVER_ENGINE`), donc le fichier de domaine les réexpose nativement comme façade. Seuls les
+  imports de `constraints.py`/`room_constraints.py`/`room_solver.py` (types et fonctions internes du
+  domaine Timefold, jamais généralisables) et ceux de `SolverState`/`_run_job_phases` (désormais
+  dans `solver_orchestration.py`, jamais dans un fichier de domaine) sont à corriger dans
+  `test_solver.py`/`test_api.py` — recherche/remplacement mécanique, un `sed` ciblé suffit,
+  vérifiable par un simple `grep` avant/après.
+- **Option B** : tout corriger explicitement y compris les imports de façade, sans aucun
+  ré-export. Plus "propre" architecturalement (aucune ambiguïté sur qui expose quoi) mais plus de
+  lignes à toucher pour un gain surtout cosmétique au stade Phase 1 (un seul moteur existe encore).
+  **Recommandation : Option A pour la Phase 1** (moins de surface de régression), avec un ménage
+  "Option B" possible en Phase 2 une fois qu'un second moteur existe réellement et que la façade
+  devient ambiguë (laquelle des deux `_get_solver_factory` la façade réexporte-t-elle ?).
+
+### 1.G — Vérification complète (checklist de non-régression)
+
+1. `./start_services.sh stop && ./start_services.sh start` — redémarrage complet (backend + frontend)
+2. `curl http://127.0.0.1:8000/api/timetable/status` — l'API répond
+3. Rejouer `pytest backend/tests/test_solver.py -q` **intégralement** (pas un sous-ensemble) —
+   nombre de tests passés/échoués identique à l'état avant refactor (relever le nombre AVANT de
+   commencer comme référence)
+4. Rejouer `pytest backend/tests/ -q` (suite complète, pas seulement `test_solver.py`) pour couvrir
+   `test_api.py` et toute dépendance transverse
+5. Test manuel bout-en-bout dans le navigateur (via le skill `run` ou le preview intégré) :
+   - Déclencher `/course-placement`, vérifier un résultat identique à avant (même score sur le même
+     jeu de données)
+   - Déclencher `/classroom-assignment`
+   - Survoler un cours dans la grille → vérifier que la heatmap s'affiche toujours (chemin Java)
+   - `GET /api/timetable/score` → score inchangé
+6. `cd backend/app/solver/timefold_engine/java_heatmap_hook && ./apache-maven-3.9.6/bin/mvn clean
+   package` — vérifier que la compilation Maven fonctionne toujours depuis le nouvel emplacement
+7. `pytest backend/app/solver/timefold_engine/java_heatmap_hook/test_java_heatmap.py
+   backend/app/solver/timefold_engine/java_heatmap_hook/test_python_incremental.py
+   backend/app/solver/timefold_engine/java_heatmap_hook/test_compare.py -q` — ces 3 fichiers vivent
+   hors de `backend/tests/` (jamais collectés par les étapes 3/4 ci-dessus) ; leurs imports corrigés
+   en §1.B.5 ne sont vérifiés nulle part ailleurs dans cette checklist, d'où cette invocation
+   explicite.
+8. Couverture de code (`coverage.py`) : comparer les pourcentages `timefold_engine/constraints.py`
+   (ex-`constraints.py`) et l'ensemble `solver_orchestration.py` + `course_placement_solver.py` +
+   `classroom_assignment_solver.py` + `optimize_pipeline_solver.py` +
+   `timefold_engine/course_placement_adapter.py`
+   (ex-`solver.py`, désormais en 5 fichiers) avant/après (architecture.md §9.D cite 98%/79% pour
+   `constraints.py`/`solver.py` — vérifier qu'aucune ligne ne devient silencieusement non couverte à
+   cause d'un import cassé masqué par un `except Exception` quelque part, et que la somme des 5
+   fichiers reste cohérente avec l'ancien total de `solver.py`)
+
+### 1.H — Risques identifiés et parade
+
+- **Risque principal** : un import oublié dans `test_solver.py` (35+ occurrences) fait échouer
+  silencieusement un test par une `ImportError` au lieu d'un vrai échec de non-régression —
+  distinguer les deux avant de conclure "tout passe".
+- **Parade** : lancer la suite complète AVANT tout déplacement de fichier, noter le nombre exact de
+  tests passés/échoués/skippés comme référence, puis comparer ce nombre (pas seulement "pytest ne
+  plante pas") après chaque sous-étape (1.B, puis 1.C, puis 1.D) plutôt qu'une seule fois à la fin —
+  isole immédiatement la sous-étape fautive si quelque chose casse.
+- **Risque secondaire** : le hook Java (`sys.path.append` avec remontée relative de dossiers dans
+  `calculate_course_heatmap`) est fragile par construction — vérifier à la main que le chemin
+  recalculé pointe toujours vers la racine du dépôt après le déplacement d'un niveau de dossier
+  supplémentaire (`solver/` → `solver/timefold_engine/java_heatmap_hook/`, donc un niveau de
+  profondeur en plus).
+
+---
+
+## Phase 2 — Implémentation Rust (`solverforge_engine`)
+
+### 2.1 Extraire la collecte de données neutre AVANT tout code Rust, puis les deux adaptateurs minces
+
+**Correction d'une erreur de raisonnement signalée en relecture** : une version précédente de cette
+section concluait qu'il fallait **dupliquer** `_build_course_placement_problem` (300+ lignes de
+lecture SQLAlchemy et de règles métier réelles — profs, préférences, contraintes réglementaires,
+cours composés, résolution de `week_type`...) entre l'adaptateur Timefold et l'adaptateur
+SolverForge, en reportant toute factorisation à une hypothétique "Phase 2bis" future. C'est
+incohérent avec ce qui était déjà décidé pour `CLASSROOM_ASSIGNMENT` (extraction de
+`_effective_timeslot_and_fields`/`_effective_headcount` **dès que** SolverForge devient un appelant
+réel, §1.1) — et surtout dangereux : dupliquer une logique métier de cette taille garantit, tôt ou
+tard, qu'un champ sera corrigé d'un côté et oublié de l'autre. Le principe "pas d'abstraction
+prématurée" ne s'applique pas ici : il sert à éviter de factoriser pour un besoin hypothétique — ici
+le second appelant n'est pas hypothétique, on est précisément en train de l'écrire dans cette phase.
+
+**Réponse corrigée à la question laissée ouverte en §1.D** (le "⚠️ Point d'attention concret" sur
+`_build_course_placement_problem`, qui renvoyait ici) : *"sa vraie généricité (produire un DTO
+neutre réutilisable par SolverForge) est une question de Phase 2, pas de Phase 1"* — la réponse
+retenue est que la Phase 2 commence précisément par construire ce DTO neutre, **avant** d'écrire la
+moindre ligne Rust.
+
+**Étape 2.1.a — Extraction, pour les deux domaines, avant tout code Rust** :
+- `timefold_engine/course_placement_adapter.py::_build_course_placement_problem` est scindée en
+  deux : une fonction de collecte neutre (ex: `course_placement_common.py::gather_course_placement_data(db,
+  school_id) -> CoursePlacementProblemData`) qui fait TOUTE la lecture SQLAlchemy et applique TOUTES
+  les règles métier (multi-établissement, sentinelles, `week_type`...) en produisant des
+  **dataclasses neutres** (`TeacherData`, `NonTeachingStaffData`, `CourseData`, `DivisionData`,
+  `TimeslotData`, `PreferenceData`, `ResourceConstraintData`, `CourseToCourseConstraintData`,
+  `ClassPartLinkData`, `GroupDemandData`, `CoursePlacementProblemData` — une par champ de l'actuel
+  `PlanningTimetable` (`non_teaching_staffs`/`class_part_links` compris, à ne pas oublier dans
+  l'esquisse) — zéro import Timefold, zéro annotation `@planning_entity`) ; et une
+  conversion finale, qui reste dans `timefold_engine/course_placement_adapter.py`, strictement
+  mécanique (`PlanningTeacher(id=d.id, name=d.name)` pour chaque `TeacherData`, etc.) — **aucune
+  règle métier dans cette dernière étape**, seulement du mapping champ à champ.
+- Même traitement pour `CLASSROOM_ASSIGNMENT` : `classroom_assignment_common.py` (déjà prévu en
+  §1.1 pour les 2 fonctions génériques) est étendu pour couvrir **toute** la collecte de données de
+  `_build_classroom_assignment_problem`, pas seulement ces 2 fonctions — même raisonnement, **mais
+  pas le même moment** : cette extraction a lieu quand le portage Rust de CLASSROOM_ASSIGNMENT
+  commence réellement (§2.2 point 5 — après COURSE_PLACEMENT, jamais les deux domaines en
+  parallèle), pas simultanément avec `course_placement_common.py` en tête de Phase 2. Cohérent avec
+  le principe déjà appliqué ailleurs dans ce plan : factoriser quand un appelant réel existe, pas
+  par anticipation.
+- **Vérification dédiée, isolée du reste de la Phase 2** : cette extraction touche le chemin de
+  production Timefold réel (même si le comportement doit rester strictement identique) — elle se
+  valide donc par la suite `test_solver.py` complète tournant encore 100% sur Timefold (nombre de
+  tests passés identique à avant, même méthode qu'en §1.G), **avant** d'écrire la moindre ligne
+  Rust. Isoler ce risque d'un seul coup plutôt que de le mélanger avec l'écriture du code Rust.
+
+**Pourquoi `course_placement_common.py`/`classroom_assignment_common.py` ne sont pas fusionnés dans
+`course_placement_solver.py`/`classroom_assignment_solver.py` (question posée explicitement)** :
+ce ne serait pas qu'une question de style, ça créerait un **import circulaire**. Chaque fichier
+`*_solver.py` doit importer les deux instances `SolverEngine` concrètes pour construire son registre
+(`TIMEFOLD_COURSE_PLACEMENT` et `SOLVERFORGE_COURSE_PLACEMENT`, depuis les deux adaptateurs — §1.E).
+Les adaptateurs, eux, ont besoin de `gather_course_placement_data()` pour implémenter `build_problem`.
+Si cette fonction vivait dans `course_placement_solver.py`, les adaptateurs devraient importer
+**depuis** ce fichier pour l'obtenir — alors que `course_placement_solver.py` importe déjà **depuis**
+ces mêmes adaptateurs pour son registre : le cycle se referme
+(`course_placement_solver.py → adapter → course_placement_solver.py`). Au-delà du cycle technique,
+c'est aussi deux responsabilités distinctes maintenues séparées tout du long de ce plan :
+`*_solver.py` répond à *"que fait cette route HTTP"* (démarrer un job, exposer des façades de
+lecture — il délègue toujours à l'`engine` choisi, il ne touche jamais aux données lui-même),
+`*_common.py` répond à *"comment construire le problème à partir de la base"* (une couche de
+données, pas d'orchestration).
+
+**Étape 2.1.b — Les deux adaptateurs SolverForge, désormais réellement minces** : une fois
+l'extraction ci-dessus validée, `solverforge_engine/course_placement_adapter.py` et
+`solverforge_engine/classroom_assignment_adapter.py` (mêmes noms de fichier que côté
+`timefold_engine/` — le moteur se lit dans le dossier, jamais répété dans le nom) appellent
+respectivement `gather_course_placement_data`/`gather_classroom_assignment_data` — **les mêmes
+fonctions que l'adaptateur Timefold**, zéro duplication de lecture SQLAlchemy — puis font leur
+propre conversion neutre → format Rust (`dataclasses.asdict()` ou équivalent, pour le passage direct
+via PyO3). Ils implémentent chacun le contrat `SolverEngine` (§1.E) pour leur domaine
+(`SOLVERFORGE_COURSE_PLACEMENT`/`SOLVERFORGE_CLASSROOM_ASSIGNMENT`) ; `course_placement_solver.py`
+ajoute une seconde entrée dans son registre de moteur pointant vers
+`solverforge_engine/course_placement_adapter.py`, `classroom_assignment_solver.py` fait de même vers
+`solverforge_engine/classroom_assignment_adapter.py` — le même contrat `SolverEngine` que Timefold,
+`write_back` compris. Au-delà de cette conversion DTO → Rust et de l'appel PyO3 lui-même (libération
+du GIL comprise), ces deux fichiers ne doivent contenir aucune autre logique.
+
+### 2.2 Portage méthodique de `constraints.py`/`room_constraints.py` en Rust — zéro régression
+
+**Structure interne du crate, miroir des deux domaines** (voir §0) : `klepsydrix_solver_core/src/`
+se découpe en deux modules, `course_placement/` (miroir de `timefold_engine/constraints.py`) et
+`classroom_assignment/` (miroir de `timefold_engine/room_constraints.py`), chacun avec son propre
+`domain.rs` (structures `#[derive(...)]` équivalentes aux `Planning*` Python) et `constraints.rs`
+(les contraintes `solverforge`). `klepsydrix_solver_py/src/` reçoit la même séparation
+(`course_placement.rs`/`classroom_assignment.rs`, chacun exposant les `#[pyfunction]` que son
+adapter Python respectif appelle) — pas un seul fichier Rust plat pour les deux domaines, pour la
+même raison que côté Python.
+
+Méthode proposée, domaine par domaine (COURSE_PLACEMENT d'abord, CLASSROOM_ASSIGNMENT ensuite —
+jamais les deux en parallèle) :
+
+**Aucun test Rust natif n'est écrit pour reproduire un scénario Python — correction importante après
+relecture.** La vérification ne compare jamais "un test Python" à "un test Rust équivalent écrit à
+la main" : elle fait tourner la suite Python **existante**, inchangée dans son intention, contre les
+deux moteurs — en appelant toujours les mêmes fonctions Python de haut niveau (celles au-dessus du
+solveur : `explain_timetable_score`, le solve complet via `course_placement_solver.py`, etc.), jamais
+du code Rust testé isolément. `test_solver.py` reste l'unique source de vérité ; le second moteur
+est simplement branché dessous.
+
+1. **Geler une référence** : avant de porter quoi que ce soit, capturer les résultats de la suite
+   `test_solver.py` existante comme oracle (scores hard/soft exacts, pas seulement pass/fail) sur un
+   corpus de scénarios représentatif (au minimum : le jeu de données de `init_demo.py`, plus les
+   scénarios déjà couverts par les tests unitaires de contraintes individuelles).
+2. **Porter une contrainte à la fois**, jamais le fichier entier d'un coup. Pour chaque fonction de
+   `constraints.py` (ex: `teacher_late_start_limit`), écrire son équivalent Rust dans
+   `course_placement/constraints.rs` (dialecte `solverforge`). La vérification se fait en
+   **paramétrant les tests Python existants qui exercent déjà cette contrainte** (ceux qui passent
+   par `_build_course_placement_problem`/`explain_timetable_score`/un solve complet — pas les tests
+   qui appellent une fonction pure directement, voir la nuance ci-dessous) pour tourner une seconde
+   fois avec `SOLVER_ENGINE="solverforge"`, via la même fixture/décorateur pytest qu'au point 3
+   ci-dessous (pas `## Phase 3` plus loin dans ce document — ce renvoi vise le point 3 de cette
+   même liste) :
+   mêmes assertions, mêmes deltas de score attendus, **aucune ligne de test nouvelle écrite en
+   Rust**. Au fur et à mesure qu'une contrainte est portée, le test Python correspondant est
+   dé-marqué (`skip`/`xfail` levé) pour la branche `solverforge` — celui qui reste encore marqué
+   indique précisément quelle contrainte n'est pas encore portée (la traçabilité vient de ce
+   marquage, pas d'un nouveau fichier de test miroir).
+   - **Cas particulier retenu pour les fonctions pures sans DB** (`weeks_overlap`,
+     `periods_overlap`, `hierarchy_overlap`, `_courses_overlap_in_time`, `_rooms_overlap` — 29
+     assertions au total réparties sur 5 tests "matrice", voir §2.2 note) : ces tests appellent
+     aujourd'hui la fonction Python directement, sans passer par le solveur (pas de DB, pas de
+     `SolverFactory`). Les faire passer par un solve complet serait disproportionné (il faudrait
+     reconstruire un contexte DB complet pour chaque cas, en isolant artificiellement la dimension
+     testée — un gros travail de fixtures pour un gain de réalisme marginal, et des échecs bien
+     plus durs à diagnostiquer). **Décision retenue** : quand son équivalent Rust est écrit, la
+     fonction est en plus exposée via PyO3 comme un simple callable Python (ex.
+     `klepsydrix_solver_py` expose `weeks_overlap(a, b)` à côté de la fonction Python du même nom) —
+     toujours aucune DB, aucun solve. Les 29 assertions existantes sont **paramétrées** pour appeler
+     les deux callables (la fonction Python de `constraints.py`, puis la version PyO3/Rust) avec les
+     mêmes valeurs attendues — jamais un second fichier de test, jamais une duplication de
+     l'assertion elle-même, juste une seconde cible d'appel ajoutée à la paramétrisation existante.
+3. **Test différentiel bout-en-bout**, par-dessus les tests paramétrés par contrainte ci-dessus :
+   une fois plusieurs contraintes portées, faire tourner le **même** jeu de données réel via les deux
+   moteurs (`SOLVER_ENGINE="timefold"` puis `"solverforge"`) et comparer le score final (`hard`/
+   `soft`) à l'identique — pas une approximation, une égalité stricte tant que les deux domaines ne
+   sont pas volontairement différents.
+4. **Les fichiers originaux de `timefold_engine/` ne sont jamais modifiés** (contrainte explicite) —
+   toute correction de bug découverte pendant le portage (ex: une contrainte Python qui s'avère déjà
+   incorrecte) est documentée comme écart assumé entre les deux moteurs, jamais corrigée
+   silencieusement dans la version Rust sans que ce soit noté comme une différence de comportement
+   intentionnelle, à valider explicitement avant la bascule.
+5. **Ordre de portage recommandé** : `course_placement/` (COURSE_PLACEMENT) d'abord car c'est le
+   domaine principal et le plus gros (~1822 lignes côté Python) ; `classroom_assignment/` seulement
+   une fois COURSE_PLACEMENT intégralement validé en Rust (il dépend déjà de types définis dans
+   `constraints.py` — `PlanningClassroom`, `PlanningPreference` — donc le portage de
+   `room_constraints.py` présuppose que leurs équivalents Rust existent déjà dans
+   `course_placement/domain.rs`).
+
+### 2.3 Ce qu'il faut abstraire DÈS MAINTENANT pour l'usage double (serveur PyO3 / futur Web Worker)
+
+Question posée explicitement — voici ma recommandation, construite à partir de ce que la discussion
+Gemini proposait et de ce que le code actuel impose comme contraintes réelles :
+
+**À structurer dès maintenant (coût faible, évite un refactor douloureux plus tard)** :
+1. **Un workspace Cargo à 3 crates dès le premier commit Rust**, même si `klepsydrix_solver_wasm`
+   reste un squelette vide pendant longtemps :
+   - `klepsydrix_solver_core` (lib Rust pure) : les structures de domaine, les contraintes
+     `solverforge`, la sérialisation (`serde`). **Zéro dépendance** à PyO3 ou wasm-bindgen.
+   - `klepsydrix_solver_py` (cdylib, PyO3/Maturin) : adaptateur serveur, le seul utilisé pour
+     l'instant.
+   - `klepsydrix_solver_wasm` (cdylib, wasm-bindgen) : squelette vide (`lib.rs` avec juste un point
+     d'entrée qui ne fait rien), pour que la structure du workspace n'ait jamais à bouger plus tard.
+   Coût de le faire dès maintenant : quasi nul (un `Cargo.toml` de workspace + 3 dossiers). Coût de
+   NE PAS le faire : réorganiser un seul gros crate en 3 plus tard oblige à retoucher tous les
+   chemins d'import Rust déjà écrits — un refactor pur sans valeur ajoutée, à éviter en le faisant
+   bien dès le départ.
+2. **Dans `klepsydrix_solver_core`, bannir toute dépendance directe à l'OS/au runtime natif** dans
+   la boucle de résolution elle-même :
+   - Pas de `std::time::Instant` en dur dans le cœur — passer un petit trait/fermeture
+     `now_ms: impl Fn() -> u64` (ou un trait `Clock`) injecté par l'appelant. Le PyO3 adapter lui
+     passe `std::time::Instant` (natif), le futur Wasm adapter lui passera `performance.now()` côté
+     JS. Le cœur ne sait pas d'où vient le temps, il consomme juste un entier.
+   - Pas de thread natif (`std::thread`) dans la boucle de résolution — rester synchrone à
+     l'intérieur du cœur ; c'est à l'adaptateur (PyO3 avec `py.allow_threads`, ou futur Worker côté
+     navigateur) de décider comment l'exécuter en tâche de fond.
+3. **Callbacks de progression et d'annulation sous forme de traits simples, pas de closures
+   opaques liées à un hôte précis** :
+   ```rust
+   pub trait SolveObserver {
+       fn on_progress(&mut self, hard: i64, soft: i64, elapsed_ms: u64);
+       fn is_cancelled(&self) -> bool;
+   }
+   ```
+   Chaque adaptateur fournit sa propre implémentation : PyO3 relaie vers un callback Python ou vers
+   un `AtomicBool` partagé (cohérent avec `SolverState.stop_requested`, déjà un verrou/booléen côté
+   Python aujourd'hui) ; le futur Wasm adapter relaiera vers `postMessage`/un flag partagé côté
+   Worker (exactement le pattern décrit dans la discussion Gemini : `SOLVE_PROGRESS`/`SOLVE_STOP`).
+4. **DTOs d'entrée/sortie en `serde::Serialize`/`Deserialize`** dans le cœur, indépendamment du
+   format de transport choisi par chaque adaptateur. Recommandation : démarrer avec du **JSON** côté
+   PyO3 (le plus simple à déboguer, le surcoût de sérialisation est négligeable comparé au temps de
+   résolution lui-même pour ce volume de données — à mesurer si ça devient un jour un vrai goulot,
+   pas supposé a priori) ; le futur Wasm adapter pourra réutiliser EXACTEMENT les mêmes structures
+   `serde` pour produire le même JSON (ou un format binaire compact plus tard, sans toucher au cœur).
+
+**À NE PAS construire maintenant (abstraction prématurée)** :
+- Le protocole `postMessage`/Web Worker réel (`SOLVE_START`/`SOLVE_PROGRESS`/...) — tant qu'aucun
+  navigateur n'exécute réellement ce code, c'est de la spéculation. Le squelette vide du crate
+  `klepsydrix_solver_wasm` suffit à garantir que la structure ne devra pas bouger ; son contenu
+  réel attend que le besoin soit confirmé (cohérent avec le principe du projet : proposer avant de
+  construire une grosse fonctionnalité, voir mémoire `feedback_reuse_and_verify.md`).
+- La persistance IndexedDB, le Wake Lock, la gestion de mise en veille — tout ça appartient
+  strictement à l'adaptateur Wasm futur, aucune raison de le concevoir avant que ce crate ait un
+  contenu réel.
+- Un mécanisme de bascule dynamique serveur ⇄ client — hors sujet de ce plan (ce plan ne couvre que
+  le choix du moteur côté serveur, pas le paradigme d'hébergement évoqué dans
+  `idees_optimisation_multi_etablissement.md`, qui reste "non tranché").
+
+---
+
+## Phase 3 — Tests comparatifs et script de compilation
+
+### 3.1 Tests comparatifs performance / qualité
+
+- **Performance** : mesurer sur le même jeu de données (`init_demo.py`, ou un jeu volontairement plus
+  gros pour anticiper le passage à l'échelle) le temps de résolution bout-en-bout, pour
+  `COURSE_PLACEMENT` et `CLASSROOM_ASSIGNMENT` séparément, avec un budget de temps IDENTIQUE —
+  concrètement, le même `TerminationPolicy(spent_limit_seconds=...)` (§1.E) construit une fois et
+  passé tel quel aux deux moteurs, pas juste "le même réglage `SOLVER_TIME_LIMIT_SECONDS`" appliqué
+  séparément de chaque côté. C'est précisément ce que `TerminationPolicy` rend possible : sans lui,
+  comparer "à budget égal" n'aurait eu aucune représentation commune à passer aux deux `run_solve`
+  (comparer à convergence, pas à budget égal, cohérent avec le fonctionnement par budget de temps
+  documenté en architecture.md §12.A).
+- **Qualité du résultat** : à budget de temps égal, comparer le score final (`hard`/`soft`) obtenu
+  par chaque moteur — SolverForge doit au minimum égaler Timefold à budget égal pour justifier la
+  migration (sinon, documenter l'écart et la décision reste ouverte, pas un critère de blocage
+  automatique mais un chiffre à produire avant toute décision de bascule par défaut).
+- Produire ces mesures sous forme d'un petit rapport reproductible (script Python qui lance les deux
+  moteurs N fois sur le même jeu de données et affiche un tableau comparatif), pas une mesure
+  manuelle unique.
+
+### 3.2 Script de compilation Rust (futur CI) — x86_64 ET ARM64
+
+**Une extension Python compilée (le `.whl` produit par Maturin) est spécifique à une architecture
+CPU** — un wheel compilé pour `x86_64` ne s'installe pas sur une machine `aarch64`, et réciproquement.
+Si la CI (ou les postes de dev) doit couvrir les deux, le script ne peut donc pas produire "un"
+wheel : il doit en produire deux, un par cible, et le mécanisme de déploiement doit savoir lequel
+installer selon la machine visée.
+
+- Script `scripts/build_solverforge.sh` (ou `backend/app/solver/solverforge_engine/build.sh`) qui :
+  1. Vérifie la présence de `cargo`/`maturin` dans l'environnement.
+  2. Prend la cible en paramètre (`--target x86_64-unknown-linux-gnu` ou
+     `--target aarch64-unknown-linux-gnu` — triplets Rust, pas juste "x86"/"arm" en texte libre),
+     avec un défaut sur l'architecture de la machine courante pour l'usage local (`maturin develop`
+     n'a besoin d'aucun paramètre d'architecture : il compile toujours pour la machine sur laquelle
+     il tourne et installe directement dans le `.venv` local — la question multi-architecture ne se
+     pose que pour `maturin build --release`, le chemin CI/distribution).
+  3. Lance `maturin build --release --target <cible>` (ou `maturin develop` en local, sans cible) pour
+     `klepsydrix_solver_py`.
+  4. Copie/installe la roue (`.whl`) générée — nommée par Maturin avec le tag d'architecture
+     (`..._manylinux_2_28_x86_64.whl` vs `..._aarch64.whl`) — dans le `.venv` **correspondant à la
+     machine cible**, jamais une roue "universelle" supposée.
+  5. Retourne un code de sortie non-zéro explicite en cas d'échec (condition nécessaire pour une
+     intégration CI future).
+- Prévoir dès maintenant un paramètre (variable d'environnement ou argument) pour builder soit en
+  mode debug (itération rapide) soit en mode release (mesures de performance Phase 3.1) — les deux
+  usages sont réels et distincts, pas une anticipation gratuite.
+
+**Deux façons de produire le wheel `aarch64` en CI, par ordre de préférence** :
+1. **Runner natif ARM64** (recommandé si disponible) : le job CI tourne directement sur une machine
+   `aarch64` (runner hébergé ou auto-hébergé) et compile nativement — aucun outillage de
+   cross-compilation à maintenir, le chemin le plus simple et le plus fiable. GitHub Actions propose
+   désormais des runners `aarch64` hébergés (à vérifier au moment de l'implémentation, les offres
+   évoluent) ; sinon, un runner auto-hébergé sur une machine ARM (ex. AWS Graviton) fait l'affaire.
+2. **Cross-compilation depuis un runner x86_64** (repli si aucun runner ARM n'est disponible/trop
+   coûteux) : `maturin build --target aarch64-unknown-linux-gnu --zig` (Zig comme linker C cible,
+   via `cargo-zigbuild` — l'approche communément recommandée pour cross-compiler des extensions
+   PyO3 sans matériel ARM physique). Coût : une dépendance de build supplémentaire (Zig) à
+   installer/maintenir dans l'environnement CI, et un chemin moins testé en pratique que la
+   compilation native.
+- Recommandation : démarrer avec l'option 1 si un runner ARM64 est accessible sans coût prohibitif —
+  ne basculer vers la cross-compilation (option 2) que si cette première option s'avère réellement
+  indisponible, pas par anticipation (mesurer avant de complexifier, même principe que partout
+  ailleurs dans ce plan).
+- Rappel utile : la discipline déjà posée en §2.3 pour `klepsydrix_solver_core` (aucun appel OS
+  direct, pas de `std::time::Instant` en dur, pas de thread natif dans le cœur) sert aussi la
+  portabilité multi-architecture, pas seulement le portage serveur/Wasm — rien à reconcevoir ici,
+  seulement à compiler deux fois.
+
+---
+
+## Phase 4 — Mise à jour d'`architecture.md`
+
+Une fois les Phases 1 à 3 effectivement terminées et vérifiées (pas avant, pour ne documenter que
+du réel) :
+- Nouvelle section (ou refonte des §8/§9/§12/§13 actuels) décrivant l'architecture multi-moteur :
+  le contrat `SolverEngine`, le rôle de `solver_orchestration.py` comme orchestrateur générique
+  partagé par les 3 points d'entrée de production (`course_placement_solver.py`,
+  `classroom_assignment_solver.py`, `optimize_pipeline_solver.py`), la localisation des deux
+  moteurs.
+- Mise à jour des renvois de chemin cassés par le déplacement (`experimental_java_heatmap` →
+  nouveau chemin, partout où architecture.md le cite).
+- Si la Phase 2/3 a abouti à un choix de moteur par défaut différent de Timefold, documenter la
+  décision et sa justification chiffrée (résultats Phase 3.1) — pas une préférence déclarée sans
+  preuve.
+- Mettre à jour `idees_optimisation_multi_etablissement.md` en conséquence : certaines pistes
+  (paradigme 5/6, Wasm) cesseront d'être "non tranchées" une fois le crate `klepsydrix_solver_core`
+  réellement découplé de l'OS (§2.3) — à refléter dans ce document de réflexion, pas seulement dans
+  architecture.md.
+
+---
+
+## Annexe — Récapitulatif des décisions tranchées
+
+1. **Renommage des points d'entrée (`solver.py`/`room_solver.py`/`teacher_assignment.py`)** →
+   Détail en §1.D. `solver.py` n'étant pas le point d'entrée d'un seul domaine (il héberge déjà les
+   3 routes de production), il est scindé en 4 fichiers plutôt que simplement renommé :
+   `solver_orchestration.py` (générique, partagé), `course_placement_solver.py`,
+   `classroom_assignment_solver.py`, `optimize_pipeline_solver.py` (un par route HTTP réelle).
+   `teacher_assignment.py` → `teacher_assignment_solver.py` (renommage pur, aucun lien avec
+   l'orchestration ci-dessus).
+2. **Correction du registre moteur** → Détail en §1.E. Une version précédente de ce plan faisait
+   porter à `solver_orchestration.py` un registre `(moteur, domaine) -> SolverEngine`, ce qui
+   l'aurait obligé à importer les moteurs concrets — contradiction avec son propre principe d'être
+   100% générique. Corrigé : chaque fichier de domaine (`course_placement_solver.py`,
+   `classroom_assignment_solver.py`, `optimize_pipeline_solver.py`) construit et résout son propre
+   registre local (via `engine_protocol.resolve_engine()`), puis passe l'instance `SolverEngine`
+   déjà choisie en paramètre — jamais un lookup fait par l'orchestrateur lui-même. Le contrat
+   `SolverEngine` a aussi été étendu avec deux champs optionnels (`explain`, `compute_heatmap`) pour
+   unifier la sélection de moteur des façades `explain_timetable_score`/`calculate_course_heatmap`
+   avec celle du chemin de résolution, plutôt que deux mécanismes de sélection parallèles.
+3. **`room_solver.py`** → Détail en §1.1. Ce n'est pas un second orchestrateur, c'est le pendant
+   `CLASSROOM_ASSIGNMENT` de ce que devient `course_placement_adapter.py` pour `COURSE_PLACEMENT` —
+   4 de ses 6 fonctions dépendent directement de Timefold, les 2 restantes
+   (`_effective_timeslot_and_fields`, `_effective_headcount`) sont génériques mais restent avec le
+   reste pour l'instant (un seul appelant, extraction prématurée sinon). L'ensemble part dans
+   `timefold_engine/classroom_assignment_adapter.py` (nom final tranché en §0), avec le même contrat
+   `SolverEngine` (§1.E) ; extraction des 2 fonctions génériques planifiée pour la Phase 2 dès que
+   SolverForge en a réellement besoin (§2.1).
+4. **`experimental_java_heatmap`** → Tranché : `timefold_engine/java_heatmap_hook/` (§1.2). Ce hook
+   dépend de JPype/`SolverFactory` Timefold, rien à voir avec SolverForge — le placer dans
+   `solverforge_engine/` aurait créé une dépendance cachée d'un moteur vers l'autre.
+5. **Abstractions à préparer dès maintenant pour PyO3 + futur Web Worker** → Détail en §2.3. En
+   résumé : la structure en 3 crates Cargo (dont un squelette Wasm vide), un trait `Clock`/temps
+   injecté plutôt que `std::time::Instant` en dur, un trait `SolveObserver` pour
+   progression/annulation, et des DTOs `serde` réutilisables — mais surtout PAS le protocole
+   `postMessage`/IndexedDB/Wake Lock lui-même, qui attend un besoin confirmé.
+6. **`teacher_assignment_solver.py` — remarque hors-scope** : ce fichier n'a aucune relation avec
+   `SolverEngine`/`solver_orchestration.py` (algorithme de flot à coût minimal autonome, zéro
+   dépendance à `SolverState`/au threading — vérifié dans le code). Le garder dans le même dossier
+   que les fichiers multi-moteurs donne l'impression trompeuse qu'il fait partie de cette
+   architecture, ce qui est faux. Pas un défaut introduit par ce plan — une cohabitation
+   pré-existante, à noter mais volontairement hors scope de cette migration (le déplacer serait un
+   chantier séparé, sans rapport avec le choix Timefold/SolverForge).
+7. **Symétrie `timefold_engine/` vs `solverforge_engine/`** → Détail en §0/§2.1/§2.2. Une version
+   précédente ne reportait le découpage par domaine (`COURSE_PLACEMENT`/`CLASSROOM_ASSIGNMENT`) que
+   côté `timefold_engine/` — `solverforge_engine/` n'avait qu'un seul fichier adapter et un crate
+   Rust sans structure interne par domaine. Corrigé : `solverforge_engine/course_placement_adapter.py`
+   + `solverforge_engine/classroom_assignment_adapter.py`, et `klepsydrix_solver_core`/
+   `klepsydrix_solver_py` découpés en modules `course_placement`/`classroom_assignment`. Deux
+   asymétries restent en revanche volontaires, pas des oublis : le dossier `rust/` à 3 crates (besoin
+   propre à SolverForge, une seule source compilée vers serveur ET navigateur — Timefold n'a pas
+   cette contrainte) et l'absence de pendant SolverForge pour `java_heatmap_hook/` (rustine vouée à
+   disparaître, pas à être reproduite, §1.2).
+8. **Suppression du nom du moteur dans les 4 fichiers adaptateurs** → Détail en §0. Les noms
+   `timefold_solver_adapter.py`/`room_solver_adapter.py`/`solverforge_solver_adapter.py`/
+   `room_solverforge_adapter.py` répétaient le moteur alors que le dossier (`timefold_engine/`,
+   `solverforge_engine/`) le dit déjà, et ne partageaient même pas un schéma cohérent entre eux
+   (suffixes différents selon le fichier). Renommés en `course_placement_adapter.py`/
+   `classroom_assignment_adapter.py` — mêmes deux noms dans les deux dossiers, le préfixe `room_`
+   abandonné partout (y compris côté Timefold) pour une cohérence complète, pas seulement côté
+   SolverForge.
+9. **Refus de dupliquer `_build_course_placement_problem` entre les deux moteurs** → Détail en
+   §2.1. Une version précédente concluait qu'il fallait dupliquer cette fonction (300+ lignes de
+   logique métier réelle) entre les deux adaptateurs, en reportant toute factorisation à une
+   hypothétique "Phase 2bis" future — incohérent avec la décision déjà prise pour
+   `CLASSROOM_ASSIGNMENT` (point 3 ci-dessus) et risqué (divergence silencieuse entre les deux
+   moteurs sur une logique critique). Corrigé : `course_placement_common.py`/
+   `classroom_assignment_common.py` (nouveaux fichiers, §0) portent toute la collecte de données
+   neutre (dataclasses sans annotation moteur), partagée par les deux adaptateurs — extraite comme
+   **première étape explicite de la Phase 2**, avant tout code Rust, validée par la suite de tests
+   complète tournant encore 100% sur Timefold. Chaque adaptateur ne garde qu'une conversion finale
+   mécanique (DTO neutre → objets natifs du moteur), zéro règle métier dupliquée.
+10. **Pourquoi `course_placement_common.py`/`classroom_assignment_common.py` restent séparés de
+    `course_placement_solver.py`/`classroom_assignment_solver.py`** → Détail en §2.1. Pas une
+    question de style : les fusionner créerait un import circulaire. Chaque `*_solver.py` importe
+    les deux instances `SolverEngine` concrètes (depuis les adaptateurs) pour son registre ; les
+    adaptateurs importent `gather_*_data()` pour leur `build_problem`. Si cette fonction vivait dans
+    `*_solver.py`, le cycle se refermerait (`*_solver.py → adapter → *_solver.py`). Les deux
+    fichiers répondent aussi à deux questions distinctes maintenues séparées tout du long de ce plan
+    : *"que fait cette route HTTP"* vs *"comment construire le problème à partir de la base"* —
+    `*_solver.py` ne touche d'ailleurs jamais aux données lui-même, il délègue toujours à l'`engine`
+    choisi.
+11. **Pas de test Rust natif dupliquant un test Python** → Détail en §2.2. Une version précédente
+    proposait, pour chaque contrainte portée, d'écrire un test Rust reproduisant le même scénario
+    qu'un test Python existant — un second corpus de tests à maintenir en parallèle, jamais demandé.
+    Corrigé : les tests Python existants (`test_solver.py`) sont **paramétrés** pour tourner une
+    seconde fois avec `SOLVER_ENGINE="solverforge"`, en appelant les mêmes fonctions Python de haut
+    niveau qu'aujourd'hui (au-dessus du solveur, ex. `explain_timetable_score`) — jamais de code
+    Rust testé isolément.
+12. **Fonctions pures sans DB** (`weeks_overlap`, `periods_overlap`, `hierarchy_overlap`,
+    `_courses_overlap_in_time`, `_rooms_overlap` — 29 assertions, 5 tests "matrice") → Détail en
+    §2.2. Les faire passer par un solve complet aurait été disproportionné (fixtures DB lourdes pour
+    isoler artificiellement chaque cas, échecs plus durs à diagnostiquer). Retenu : chaque fonction
+    est exposée en plus via PyO3 comme callable Python (toujours aucune DB, aucun solve), et les 29
+    assertions existantes sont paramétrées pour appeler les deux callables (Python et PyO3/Rust)
+    avec les mêmes valeurs attendues — même principe que le point 11, appliqué à ce cas particulier.
+13. **Vérifier la couverture de test AVANT toute modification de Phase 1** → Détail en Phase 0
+    (promue en phase à part entière, avant même la Phase 1). Toute la méthode de vérification de ce
+    plan — "zéro régression" en Phase 1, parité Python/Rust en Phase 2 — ne vaut que ce que vaut
+    `test_solver.py` aujourd'hui : une branche non couverte reste invisible des deux côtés. Mesure
+    précise par fichier (`pytest --cov` ciblé sur les 4 fichiers de la Phase 1), tri ligne par ligne
+    des manques (code défensif inatteignable documenté comme tel vs vraie logique métier non testée,
+    corrigée immédiatement), priorité à `constraints.py`/`room_constraints.py` (portés en Rust en
+    Phase 2, donc ceux dont la complétude conditionne directement la qualité de la Phase 2).
+14. **`TerminationPolicy` — le budget de résolution n'était jamais rendu neutre** → Détail en §1.D/
+    §1.E. Trouvé en relecture approfondie : `_run_solve_phase` était décrit comme "100% générique"
+    mais recevait un `termination_config` de type `Any` construit, dans les faits, par
+    `_course_placement_termination_config` — un objet Timefold (`TerminationConfig`/`Duration`/
+    `TerminationCompositionStyle`), transmis tel quel à `engine.run_solve(...)` **quel que soit le
+    moteur résolu**. Avec `SOLVER_ENGINE="solverforge"`, l'adaptateur Rust aurait reçu un objet
+    Timefold qu'il ne sait pas interpréter — le même problème que celui déjà corrigé pour
+    `build_problem` (DTO neutre, §2.1), jamais appliqué au budget de résolution. Corrigé :
+    `TerminationPolicy` (dataclass neutre, 3 champs : `best_score_feasible`, `spent_limit_seconds`,
+    `unimproved_spent_limit_seconds`) construite directement par les 3 fichiers d'entrée — zéro
+    import Timefold — et traduite en interne par chaque `run_solve` vers son propre mécanisme
+    (`TerminationConfig` côté Timefold, un mécanisme Rust équivalent côté SolverForge). Ce manque
+    rendait aussi incohérente la comparaison à "budget de temps identique" prévue en §3.1, qui
+    suppose implicitement une représentation de budget partageable entre les deux moteurs.
+15. **Annexe point 8, imprécision corrigée** : disait que les 4 anciens noms d'adaptateurs
+    "répétaient le moteur" — faux pour 2 d'entre eux (`room_solver_adapter.py`/
+    `room_solverforge_adapter.py` ne mentionnaient déjà aucun moteur dans leur nom). La vraie raison
+    de les renommer eux aussi était l'absence de schéma cohérent entre les 4 noms, pas la répétition
+    du moteur.
+16. **`__init__.py` de `timefold_engine`/`solverforge_engine`** : §1.A renvoyait à "1.D" pour
+    trancher vide vs ré-exports, mais 1.D n'en parlait jamais. Tranché : vide dans les deux cas —
+    aucun consommateur n'importe `from backend.app.solver.timefold_engine import X`, tous importent
+    le sous-module précis (`timefold_engine.course_placement_adapter`, etc.), donc aucun ré-export
+    de package n'est nécessaire.
+17. **Liste de DTOs incomplète en §2.1** : l'esquisse de `CoursePlacementProblemData` omettait
+    `non_teaching_staffs` et `class_part_links` (deux champs réels de `PlanningTimetable`, pas des
+    cas annexes) — ajoutés à la liste des dataclasses neutres à couvrir.
+18. **Ordre d'extraction clarifié entre §2.1 et §2.2** : §2.1 disait extraire
+    `course_placement_common.py` et `classroom_assignment_common.py` "même timing", ce qui pouvait
+    se lire comme simultané — alors que §2.2 porte les contraintes Rust domaine par domaine
+    (COURSE_PLACEMENT d'abord). Précisé : chaque extraction se fait quand le portage Rust de SON
+    domaine commence, pas les deux d'un coup en tête de Phase 2 — cohérent avec le principe déjà
+    appliqué ailleurs ("pas avant d'avoir un appelant réel").
+19. **Collision de numérotation** : `## 1. Deux décisions à trancher` (§1.1/§1.2) et `## Phase 1`
+    (1.A-1.H) partageaient le chiffre "1" sous deux schémas différents — source de confusion à la
+    lecture. Le titre de la première section est renommé pour ne plus porter de numéro, les renvois
+    `§1.1`/`§1.2` restent inchangés (coût de renumérotation disproportionné pour un gain cosmétique).
+20. **Vérification du correctif §1.B.5 jamais couverte par la checklist** : les 3 fichiers de test
+    internes à `java_heatmap_hook/` (`test_java_heatmap.py`/`test_python_incremental.py`/
+    `test_compare.py`) sont corrigés en §1.B mais vivent hors de `backend/tests/` — `pytest
+    backend/tests/` (§1.G) ne les exécute donc jamais. Ajouté à §1.G : une invocation explicite de
+    ces 3 fichiers.
+21. **`get_solver_factory` retiré du contrat `SolverEngine`** → Détail en §1.E. Trouvé en vérifiant
+    une affirmation posée sans preuve ("probablement aucun équivalent à cacher côté SolverForge") :
+    la discussion Gemini déjà lue dans cette conversation confirme que la liaison aux contraintes
+    côté `solverforge` se fait par monomorphisation **à la compilation** du crate, jamais à
+    l'exécution — contrairement à `SolverFactory.create()` côté Timefold, qui retraduit du bytecode
+    Python en classes JVM **à chaque process** (~0.6-0.9s, d'où `_SOLVER_FACTORY_CACHE`). Le
+    mécanisme que ce cache amortit n'a donc structurellement pas d'équivalent côté Rust compilé
+    ahead-of-time. Exposer `get_solver_factory` dans le contrat générique aurait forcé SolverForge à
+    implémenter un point qui ne lui sert à rien — la même catégorie d'erreur que le
+    `termination_config` Timefold-typé déjà corrigée (point 14). Corrigé : `_get_solver_factory`/
+    `_SOLVER_FACTORY_CACHE` restent des détails internes à `timefold_engine/course_placement_adapter.py`,
+    appelés directement par ses propres `run_solve`/`explain`/`compute_heatmap` (qui vivent dans le
+    même fichier) — jamais exposés comme membre du contrat `SolverEngine`, dont la signature de
+    `run_solve` perd son paramètre `factory` (`(problem, policy, on_progress) -> solution`).
