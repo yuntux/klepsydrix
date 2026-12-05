@@ -9,4 +9,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 klepsydrix_solver_core = { path = "../klepsydrix_solver_core" }
+solverforge = "0.32.0"
 pyo3 = { version = "0.22", features = ["extension-module"] }

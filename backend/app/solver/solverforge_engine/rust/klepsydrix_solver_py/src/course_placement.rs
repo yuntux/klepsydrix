@@ -5,6 +5,40 @@
 
 use pyo3::prelude::*;
 
+use klepsydrix_solver_core::course_placement::{Course, Schedule};
+use solverforge::analyze;
+
+/// Score un `Schedule` minimal (une seule contrainte réelle portée pour l'instant, voir
+/// `klepsydrix_solver_core::course_placement::teacher_conflict`) à partir d'une liste de cours
+/// décrits par tuples scalaires — PAS encore le vrai `build_problem` (celui-ci viendra une fois
+/// `course_placement_common.gather_course_placement_data` câblé sur ce crate, §2.1.b). Appelée
+/// pour l'instant directement par un test paramétré de `test_solver.py`, à la même manière que
+/// les 5 fonctions pures ci-dessous (§2.2 point 2/3).
+#[pyfunction]
+fn score_teacher_conflict(
+    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Option<i64>, Option<i64>)>,
+) -> (i64, i64) {
+    let courses = courses
+        .into_iter()
+        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, day_of_week, minutes_from_midnight)| {
+            Course {
+                id,
+                parent_id,
+                duration_minutes,
+                period_mask,
+                week_type,
+                teacher_ids,
+                day_of_week,
+                minutes_from_midnight,
+                timeslot_idx: None,
+            }
+        })
+        .collect();
+    let schedule = Schedule { courses, score: None };
+    let analysis = analyze(&schedule);
+    (analysis.score.hard(), analysis.score.soft())
+}
+
 #[pyfunction]
 fn weeks_overlap(w1: &str, w2: &str) -> bool {
     klepsydrix_solver_core::course_placement::weeks_overlap(w1, w2)
@@ -32,5 +66,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(periods_overlap, m)?)?;
     m.add_function(wrap_pyfunction!(hierarchy_overlap, m)?)?;
     m.add_function(wrap_pyfunction!(courses_overlap_in_time, m)?)?;
+    m.add_function(wrap_pyfunction!(score_teacher_conflict, m)?)?;
     Ok(())
 }

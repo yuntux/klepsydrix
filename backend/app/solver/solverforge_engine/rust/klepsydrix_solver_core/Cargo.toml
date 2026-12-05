@@ -7,4 +7,9 @@ edition.workspace = true
 # rester utilisable aussi bien par klepsydrix_solver_py (serveur) que par le futur
 # klepsydrix_solver_wasm (navigateur). serde (DTOs d'entrée/sortie du cœur, §2.3 point 4) sera
 # ajoutée quand domain.rs aura un contenu réel à sérialiser — inutile tant qu'il est vide.
+#
+# solverforge (voir §0 "Correction majeure" du plan) : ni ce crate, ni solverforge lui-même, ne
+# dépendent de PyO3/wasm-bindgen — la façade solverforge reste donc utilisable depuis les deux
+# cibles, exactement comme ce crate.
 [dependencies]
+solverforge = "0.32.0"

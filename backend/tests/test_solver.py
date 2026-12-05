@@ -2321,6 +2321,60 @@ def test_rooms_overlap_matrix(engine):
 
 
 # =====================================================================================
+# teacher_conflict — première contrainte RÉELLE portée en Rust (plan_migration_multi_solver.md
+# §2.2/§0 "Correction majeure" : klepsydrix_solver_core::course_placement::teacher_conflict,
+# écrite avec le DSL ConstraintFactory du vrai crate `solverforge`, pas un DSL maison). Compare le
+# score produit par la vraie contrainte Timefold (explain_timetable_score, scénario DB pinné —
+# même style que les tests "Contraintes de salle" ci-dessous) à celui produit par
+# `klepsydrix_solver_py.score_teacher_conflict` sur un scénario équivalent décrit par tuples
+# scalaires (`score_teacher_conflict` ne passe pas encore par `gather_course_placement_data`,
+# voir §2.1.b — pas encore fait). Pas un test Rust natif : les deux côtés passent par du code
+# déjà exercé/vérifié ailleurs (explain_timetable_score côté Python), seule la comparaison est
+# nouvelle.
+# =====================================================================================
+
+def test_teacher_conflict_matches_rust_port(db_session: Session):
+    """
+    Même stratégie de construction que test_calculate_course_heatmap_..._unplaced_entities
+    ci-dessus, pour la même raison : un cours PINNED/placé en base ne peut pas être créé en
+    conflit direct avec un autre (Course.validate_placement_conflicts lève avant même la
+    création) — passer par calculate_course_heatmap (un cours déjà placé, un cours cible non
+    placé dont on simule virtuellement le placement) contourne ce validateur sans jamais
+    persister l'état en conflit, exactement comme le fait déjà cette suite pour heatmap/teacher
+    conflict plus haut.
+    """
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from klepsydrix_solver_py import score_teacher_conflict
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_TC1", "first_name": "Prof", "last_name": "TC1", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+
+    other_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 60,
+        "teacher_ids": [teacher.id], "timeslot_id": ts1.id,
+    })
+    target_course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 60,
+        "teacher_ids": [teacher.id],
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, target_course.id, school.id)
+    reasons = {r["name"]: r for r in heatmap[str(ts1.id)]["reasons"]}
+    assert "Teacher conflict" in reasons
+    python_hard = reasons["Teacher conflict"]["impact_hard"]
+    assert python_hard == -1000  # oracle : même enseignant, même créneau — conflit réel
+
+    rust_hard, rust_soft = score_teacher_conflict([
+        (other_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
+        (target_course.id, None, 60, 0, "W", [teacher.id], ts1.day_of_week, ts1.minutes_from_midnight),
+    ])
+    assert (rust_hard, rust_soft) == (python_hard, 0)
+
+
+# =====================================================================================
 # Contraintes de salle du domaine COURSE_PLACEMENT (constraints.py, plan salles §2.2) — jusqu'ici
 # non couvertes par la suite permanente (seulement vérifiées via des scripts de spike jetables
 # pendant la tâche #5, jamais promus en tests pytest). leaf_classroom_conflict et
