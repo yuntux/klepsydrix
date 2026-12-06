@@ -964,7 +964,19 @@ recompile) si l'espace disque redevient critique.
 
 Suite verte (999 tests, 10 différentiels `*_matches_rust_port`).
 
-Reste donc, pour COURSE_PLACEMENT : ~50 contraintes réelles (`group_link_conflict`
+**`resource_preference_hard`/`soft_penalty`/`soft_reward` portées** : réutilisent le squelette de
+jointure de `leaf_classroom_unsuited` (Course→Timeslot via `equal_bi`, puis →Preference via
+`equal_on`) — nouvelle fonction `is_preference_violated` (miroir de `_is_preference_violated`,
+dispatch par `resource_type` sur les champs déjà présents de `Course` : `teacher_ids`,
+`division_ids`, `non_teaching_staff_ids`, `id` — zéro nouveau champ de domaine nécessaire pour ce
+lot). `ConstraintSet` accepte jusqu'à 32 éléments en tuple côté `solverforge` (vérifié dans le
+crate, aucune limite comme celle des tuples PyO3), donc pas de souci d'arité à anticiper côté
+`define_constraints`. Vérifiées en réutilisant la fixture Python déjà existante
+(`test_course_heatmap_with_indisponibility`), oracle `calculate_course_heatmap`.
+
+Suite verte (1001 tests, 12 différentiels).
+
+Reste donc, pour COURSE_PLACEMENT : ~47 contraintes réelles (`group_link_conflict`
 suit un motif proche mais à 3 entités, `PlanningClassPartLink` compris, pas encore porté) ; les
 contraintes `teacher_max_*`/`division_max_*`
 groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/

@@ -2779,6 +2779,114 @@ def test_time_efficiency_and_variety_matches_rust_port(db_session: Session):
     assert breakdown_not_adjacent.get("Student group subject variety", (0, 0, 0))[:2] == (0, 0)
 
 
+def test_resource_preference_hard_matches_rust_port(db_session: Session):
+    """`resource_preference_hard` : même fixture que `test_course_heatmap_with_indisponibility`
+    plus haut (préférence "Indisponible" (Unsuited) sur le professeur, pour un créneau précis)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_RPHR", "first_name": "Prof", "last_name": "Rphr", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+    ResourcePreference.create(db_session, {
+        "resource_type": "Teacher", "resource_id": teacher.id, "timeslot_id": ts2.id,
+        "preference_level": "Unsuited", "week_type": "W",
+    })
+    course = Course.create(db_session, {
+        "subject_id": subject.id, "teacher_ids": [teacher.id], "school_id": school.id, "duration_minutes": 30,
+    })
+    db_session.commit()
+
+    heatmap = calculate_course_heatmap(db_session, course.id, school.id)
+    assert heatmap[str(ts1.id)]["hard"] == 0
+    python_hard = heatmap[str(ts2.id)]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [_rust_course(course.id, 0, duration_minutes=30, teacher_ids=[teacher.id])],
+        [_rust_pref(0, "Teacher", teacher.id, 0, "Unsuited", "W", 0)],
+    )
+    assert breakdown.get("Resource unavailability (strict)", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : même préférence, mais un professeur différent (pas visé) sur le cours.
+    other_teacher = Teacher.create(db_session, {"code": "T_RPHR2", "first_name": "Prof", "last_name": "Rphr2", "school_id": school.id})
+    _, _, breakdown_no_match = score_course_placement(
+        [_rust_ts(0, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [_rust_course(course.id, 0, duration_minutes=30, teacher_ids=[other_teacher.id])],
+        [_rust_pref(0, "Teacher", teacher.id, 0, "Unsuited", "W", 0)],
+    )
+    assert breakdown_no_match.get("Resource unavailability (strict)", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_resource_preference_soft_penalty_and_reward_matches_rust_port(db_session: Session):
+    """`resource_preference_soft_penalty`/`resource_preference_soft_reward` : même fixture que
+    `resource_preference_hard` ci-dessus, `preference_level` "Undesirable"/"Preferred" plutôt
+    qu'"Unsuited" — oracle `calculate_course_heatmap`, score soft plutôt que hard."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import calculate_course_heatmap
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+
+    # Undesirable : pénalité soft.
+    teacher_u = Teacher.create(db_session, {"code": "T_RPSU", "first_name": "Prof", "last_name": "Rpsu", "school_id": school.id})
+    ts_u = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ResourcePreference.create(db_session, {
+        "resource_type": "Teacher", "resource_id": teacher_u.id, "timeslot_id": ts_u.id,
+        "preference_level": "Undesirable", "week_type": "W",
+    })
+    course_u = Course.create(db_session, {
+        "subject_id": subject.id, "teacher_ids": [teacher_u.id], "school_id": school.id, "duration_minutes": 30,
+    })
+    db_session.commit()
+
+    heatmap_u = calculate_course_heatmap(db_session, course_u.id, school.id)
+    python_soft_undesirable = heatmap_u[str(ts_u.id)]["soft"]
+    assert python_soft_undesirable == -10
+
+    _, _, breakdown_u = score_course_placement(
+        [_rust_ts(0, ts_u.day_of_week, ts_u.minutes_from_midnight)],
+        [_rust_course(course_u.id, 0, duration_minutes=30, teacher_ids=[teacher_u.id])],
+        [_rust_pref(0, "Teacher", teacher_u.id, 0, "Undesirable", "W", 0)],
+    )
+    assert breakdown_u.get("Resource preference undesirable", (0, 0, 0))[:2] == (0, python_soft_undesirable)
+
+    # Preferred : récompense soft.
+    teacher_p = Teacher.create(db_session, {"code": "T_RPSP", "first_name": "Prof", "last_name": "Rpsp", "school_id": school.id})
+    ts_p = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+    ResourcePreference.create(db_session, {
+        "resource_type": "Teacher", "resource_id": teacher_p.id, "timeslot_id": ts_p.id,
+        "preference_level": "Preferred", "week_type": "W",
+    })
+    course_p = Course.create(db_session, {
+        "subject_id": subject.id, "teacher_ids": [teacher_p.id], "school_id": school.id, "duration_minutes": 30,
+    })
+    db_session.commit()
+
+    heatmap_p = calculate_course_heatmap(db_session, course_p.id, school.id)
+    python_soft_preferred = heatmap_p[str(ts_p.id)]["soft"]
+    assert python_soft_preferred == 10
+
+    _, _, breakdown_p = score_course_placement(
+        [_rust_ts(0, ts_p.day_of_week, ts_p.minutes_from_midnight)],
+        [_rust_course(course_p.id, 0, duration_minutes=30, teacher_ids=[teacher_p.id])],
+        [_rust_pref(0, "Teacher", teacher_p.id, 0, "Preferred", "W", 0)],
+    )
+    assert breakdown_p.get("Resource preference preferred", (0, 0, 0))[:2] == (0, python_soft_preferred)
+
+    # Cas négatif : préférence Preferred, mais professeur différent — aucune récompense.
+    other_teacher = Teacher.create(db_session, {"code": "T_RPSP2", "first_name": "Prof", "last_name": "Rpsp2", "school_id": school.id})
+    _, _, breakdown_no_match = score_course_placement(
+        [_rust_ts(0, ts_p.day_of_week, ts_p.minutes_from_midnight)],
+        [_rust_course(course_p.id, 0, duration_minutes=30, teacher_ids=[other_teacher.id])],
+        [_rust_pref(0, "Teacher", teacher_p.id, 0, "Preferred", "W", 0)],
+    )
+    assert breakdown_no_match.get("Resource preference preferred", (0, 0, 0))[:2] == (0, 0)
+
+
 def test_course_day_overflow_matches_rust_port(db_session: Session):
     """`course_day_overflow` : un cours dont la fin dépasse `absolute_end_of_day` du créneau. Même
     stratégie de placement virtuel (heatmap) que les tests de conflit ci-dessus — le validateur

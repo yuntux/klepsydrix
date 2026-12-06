@@ -14,8 +14,9 @@ solverforge::planning_model! {
         course_break_overlap, course_day_overflow, courses_overlap_in_time, division_conflict,
         division_time_efficiency, hierarchy_overlap, leaf_classroom_conflict,
         leaf_classroom_unsuited, non_teaching_staff_conflict, penalize_unassigned_course,
-        periods_overlap, stability_penalty, student_group_subject_variety, teacher_conflict,
-        teacher_time_efficiency, weeks_overlap,
+        periods_overlap, resource_preference_hard, resource_preference_soft_penalty,
+        resource_preference_soft_reward, stability_penalty, student_group_subject_variety,
+        teacher_conflict, teacher_time_efficiency, weeks_overlap,
     };
     pub use domain::{Course, Preference, Schedule, Timeslot};
 }

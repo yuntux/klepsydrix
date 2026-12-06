@@ -90,6 +90,29 @@ fn courses_share_teacher(c1_teacher_ids: &[usize], c2_teacher_ids: &[usize]) -> 
     c1_teacher_ids.iter().any(|t1| c2_teacher_ids.contains(t1))
 }
 
+/// Miroir de `constraints.py::_is_preference_violated` — PAS les objets `course`/`pref` complets,
+/// signature scalaire (mêmes raisons que `hierarchy_overlap` plus haut). La branche `"Classroom"`
+/// retourne toujours `false` côté Python (absorbée par `leaf_classroom_unsuited`/
+/// `classroom_group_capacity`, `classroom` n'étant plus une `PlanningVariable` de ce domaine) —
+/// reproduite à l'identique, pas simplifiée/omise.
+fn is_preference_violated(
+    resource_type: &str,
+    resource_id: usize,
+    course_id: usize,
+    course_teacher_ids: &[usize],
+    course_division_ids: &[usize],
+    course_non_teaching_staff_ids: &[usize],
+) -> bool {
+    match resource_type {
+        "Teacher" => course_teacher_ids.contains(&resource_id),
+        "Classroom" => false,
+        "Division" => course_division_ids.contains(&resource_id),
+        "Course" => course_id == resource_id,
+        "NonTeachingStaff" => course_non_teaching_staff_ids.contains(&resource_id),
+        _ => false,
+    }
+}
+
 /// Miroir exact de `constraints.py::_courses_share_division` — porte sur `all_division_ids`, PAS
 /// `division_ids` (champ distinct, voir domain.rs).
 fn courses_share_division(c1_all_division_ids: &[usize], c2_all_division_ids: &[usize]) -> bool {
@@ -356,6 +379,102 @@ pub fn leaf_classroom_unsuited() -> impl IncrementalConstraint<Schedule, HardSof
         .named("Leaf classroom unsuited")
 }
 
+/// Miroir de `constraints.py::resource_preference_hard` — même squelette de jointure que
+/// `leaf_classroom_unsuited` (Course→Timeslot via `equal_bi`, puis →Preference via `equal_on`),
+/// sans le filtre initial `!leaf_classroom_ids.is_empty()` (`resource_preference_hard` porte sur
+/// N'IMPORTE QUELLE ressource via `is_preference_violated`, pas spécifiquement la salle). Le
+/// `course.timeslot is not None` du Python est géré structurellement par la première jointure.
+pub fn resource_preference_hard() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            Schedule::timeslots(),
+            equal_bi(|c: &Course| c.timeslot_idx, |ts: &Timeslot| Some(ts.index)),
+        ))
+        .join((
+            Schedule::preferences(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Timeslot>>| row.right.entity.index,
+                |pref: &Leaf<'_, Preference>| pref.entity.timeslot_idx,
+            ),
+        ))
+        .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
+            pref.preference_level == "Unsuited"
+                && weeks_overlap(&course.week_type, &pref.week_type)
+                && periods_overlap(course.period_mask, pref.period_mask)
+        })
+        .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
+            is_preference_violated(
+                &pref.resource_type, pref.resource_id, course.id,
+                &course.teacher_ids, &course.division_ids, &course.non_teaching_staff_ids,
+            )
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Resource unavailability (strict)")
+}
+
+/// Miroir de `constraints.py::resource_preference_soft_penalty` — copie structurelle exacte de
+/// `resource_preference_hard` ci-dessus, `preference_level` et poids seuls changés.
+pub fn resource_preference_soft_penalty() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            Schedule::timeslots(),
+            equal_bi(|c: &Course| c.timeslot_idx, |ts: &Timeslot| Some(ts.index)),
+        ))
+        .join((
+            Schedule::preferences(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Timeslot>>| row.right.entity.index,
+                |pref: &Leaf<'_, Preference>| pref.entity.timeslot_idx,
+            ),
+        ))
+        .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
+            pref.preference_level == "Undesirable"
+                && weeks_overlap(&course.week_type, &pref.week_type)
+                && periods_overlap(course.period_mask, pref.period_mask)
+        })
+        .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
+            is_preference_violated(
+                &pref.resource_type, pref.resource_id, course.id,
+                &course.teacher_ids, &course.division_ids, &course.non_teaching_staff_ids,
+            )
+        })
+        .penalize(HardSoftScore::of_soft(10))
+        .named("Resource preference undesirable")
+}
+
+/// Miroir de `constraints.py::resource_preference_soft_reward` — copie structurelle exacte,
+/// `preference_level` et `.reward()` au lieu de `.penalize()`.
+pub fn resource_preference_soft_reward() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            Schedule::timeslots(),
+            equal_bi(|c: &Course| c.timeslot_idx, |ts: &Timeslot| Some(ts.index)),
+        ))
+        .join((
+            Schedule::preferences(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Timeslot>>| row.right.entity.index,
+                |pref: &Leaf<'_, Preference>| pref.entity.timeslot_idx,
+            ),
+        ))
+        .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
+            pref.preference_level == "Preferred"
+                && weeks_overlap(&course.week_type, &pref.week_type)
+                && periods_overlap(course.period_mask, pref.period_mask)
+        })
+        .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
+            is_preference_violated(
+                &pref.resource_type, pref.resource_id, course.id,
+                &course.teacher_ids, &course.division_ids, &course.non_teaching_staff_ids,
+            )
+        })
+        .reward(HardSoftScore::of_soft(10))
+        .named("Resource preference preferred")
+}
+
 /// Miroir de `constraints.py::stability_penalty` — unaire, `ONE_SOFT`. Le `course.timeslot is not
 /// None` du Python est géré structurellement : `filter` sur `Option` directement (pas de jointure
 /// nécessaire, aucun champ de `Timeslot` n'est consommé, seul l'INDEX est comparé).
@@ -553,5 +672,8 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         student_group_subject_variety(),
         teacher_time_efficiency(),
         division_time_efficiency(),
+        resource_preference_hard(),
+        resource_preference_soft_penalty(),
+        resource_preference_soft_reward(),
     )
 }
