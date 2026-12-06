@@ -12,17 +12,21 @@ solverforge::planning_model! {
 
     pub use constraints::{
         course_break_overlap, course_day_overflow, courses_overlap_in_time, division_conflict,
-        division_time_efficiency, group_link_conflict, hierarchy_overlap,
-        leaf_classroom_conflict, leaf_classroom_unsuited, non_teaching_staff_conflict,
-        penalize_unassigned_course, periods_overlap, resource_preference_hard,
-        resource_preference_soft_penalty, resource_preference_soft_reward, stability_penalty,
-        student_group_subject_variety, teacher_conflict, teacher_early_end_limit,
-        teacher_late_start_limit, teacher_max_hours_per_am, teacher_max_hours_per_day,
-        teacher_max_hours_per_pm, teacher_max_presence_days, teacher_max_worked_am,
-        teacher_max_worked_pm, teacher_min_free_days, teacher_only_one_half_day_per_day,
-        teacher_time_efficiency, weeks_overlap,
+        division_max_hours_per_am, division_max_hours_per_day, division_max_hours_per_pm,
+        division_max_pedagogic_weight_per_am, division_max_pedagogic_weight_per_day,
+        division_max_pedagogic_weight_per_pm, division_time_efficiency, group_link_conflict,
+        hierarchy_overlap, leaf_classroom_conflict, leaf_classroom_unsuited,
+        non_teaching_staff_conflict, penalize_unassigned_course, periods_overlap,
+        resource_preference_hard, resource_preference_soft_penalty,
+        resource_preference_soft_reward, stability_penalty, student_group_subject_variety,
+        teacher_conflict, teacher_early_end_limit, teacher_late_start_limit,
+        teacher_max_hours_per_am, teacher_max_hours_per_day, teacher_max_hours_per_pm,
+        teacher_max_presence_days, teacher_max_worked_am, teacher_max_worked_pm,
+        teacher_min_free_days, teacher_only_one_half_day_per_day, teacher_time_efficiency,
+        weeks_overlap,
     };
     pub use domain::{
-        ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
+        ClassPartLink, Course, Division, Preference, ResourceConstraint, Schedule, Teacher,
+        Timeslot,
     };
 }

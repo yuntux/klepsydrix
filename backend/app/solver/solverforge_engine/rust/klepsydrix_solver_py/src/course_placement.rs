@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use klepsydrix_solver_core::course_placement::{
-    ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
+    ClassPartLink, Course, Division, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
 };
 use solverforge::analyze;
 
@@ -84,6 +84,14 @@ struct PyCourse {
     forbid_break_overlap: bool,
     original_timeslot_idx: Option<usize>,
     timeslot_idx: Option<usize>,
+    // `float` côté Python (`pedagogic_weight_total`), converti en entier "x10" ici — PAS stocké
+    // comme `f64` sur `Course` (voir `domain.rs` : `#[planning_entity]` dérive `Eq`, non
+    // implémenté par `f64`). Cette version de `#[derive(FromPyObject)]` (pyo3 0.22.6,
+    // `frompyobject.rs` vérifié dans le crate téléchargé) n'a PAS d'attribut `default` — contrairement
+    // au défaut Python `PlanningCourse.pedagogic_weight_total: float = 0.0`, l'attribut DOIT être
+    // présent sur l'objet passé par `score_course_placement` ; `_rust_course` (test_solver.py) lui
+    // donne un défaut Python explicite `0.0` pour ne pas casser les appels existants.
+    pedagogic_weight_total: f64,
 }
 
 impl From<PyCourse> for Course {
@@ -104,6 +112,7 @@ impl From<PyCourse> for Course {
             forbid_break_overlap: c.forbid_break_overlap,
             original_timeslot_idx: c.original_timeslot_idx,
             timeslot_idx: c.timeslot_idx,
+            pedagogic_weight_total_x10: (c.pedagogic_weight_total * 10.0).round() as i64,
         }
     }
 }
@@ -168,6 +177,29 @@ impl From<PyResourceConstraint> for ResourceConstraint {
     }
 }
 
+/// Miroir PyO3 de la vraie `PlanningDivision` — `max_pedagogic_weight_per_day/morning/afternoon`
+/// restent des `float` Python ici (comme l'original), convertis en entier "x10" dans `From<PyDivision>
+/// for Division` (voir `domain.rs` : le struct Rust les stocke PRÉ-CONVERTIS, `f64` n'implémentant
+/// pas `Eq`).
+#[derive(FromPyObject)]
+struct PyDivision {
+    id: usize,
+    max_pedagogic_weight_per_day: Option<f64>,
+    max_pedagogic_weight_per_morning: Option<f64>,
+    max_pedagogic_weight_per_afternoon: Option<f64>,
+}
+
+impl From<PyDivision> for Division {
+    fn from(d: PyDivision) -> Self {
+        Division {
+            id: d.id,
+            max_pedagogic_weight_per_day_x10: d.max_pedagogic_weight_per_day.map(|w| (w * 10.0).round() as i64),
+            max_pedagogic_weight_per_morning_x10: d.max_pedagogic_weight_per_morning.map(|w| (w * 10.0).round() as i64),
+            max_pedagogic_weight_per_afternoon_x10: d.max_pedagogic_weight_per_afternoon.map(|w| (w * 10.0).round() as i64),
+        }
+    }
+}
+
 /// Score un `Schedule` (toutes les contraintes réelles portées à date, voir
 /// `klepsydrix_solver_core::course_placement::define_constraints`) à partir de tuples scalaires
 /// `Timeslot`/`Course` — PAS encore le vrai `build_problem` (celui-ci viendra une fois
@@ -192,7 +224,7 @@ impl From<PyResourceConstraint> for ResourceConstraint {
 /// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
 /// = un ajout nommé, jamais un décalage de position à répercuter partout).
 #[pyfunction]
-#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new()))]
+#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new(), divisions=Vec::new()))]
 fn score_course_placement(
     timeslots: Vec<PyTimeslot>,
     courses: Vec<PyCourse>,
@@ -200,15 +232,17 @@ fn score_course_placement(
     class_part_links: Vec<PyClassPartLink>,
     teacher_ids: Vec<usize>,
     resource_constraints: Vec<PyResourceConstraint>,
+    divisions: Vec<PyDivision>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
     let preferences = preferences.into_iter().map(Preference::from).collect();
     let class_part_links = class_part_links.into_iter().map(ClassPartLink::from).collect();
     let teachers = teacher_ids.into_iter().map(|id| Teacher { id }).collect();
     let resource_constraints = resource_constraints.into_iter().map(ResourceConstraint::from).collect();
+    let divisions = divisions.into_iter().map(Division::from).collect();
     let courses = courses.into_iter().map(Course::from).collect();
     let schedule = Schedule {
-        timeslots, preferences, class_part_links, teachers, resource_constraints, courses,
+        timeslots, preferences, class_part_links, teachers, divisions, resource_constraints, courses,
         score: None,
     };
     let analysis = analyze(&schedule);

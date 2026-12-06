@@ -2352,9 +2352,13 @@ def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440
     )
 
 
-def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), class_part_ids=(), forbid_break_overlap=False, original_timeslot_idx=None):
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), class_part_ids=(), forbid_break_overlap=False, original_timeslot_idx=None, pedagogic_weight_total=0.0):
     """Construit un objet Course pour `klepsydrix_solver_py.score_course_placement` (voir
-    `_rust_ts` ci-dessus pour pourquoi un `SimpleNamespace` plutôt qu'un tuple)."""
+    `_rust_ts` ci-dessus pour pourquoi un `SimpleNamespace` plutôt qu'un tuple).
+    `pedagogic_weight_total` : défaut `0.0` donné ICI (côté Python), PAS côté Rust — `PyCourse`
+    (`klepsydrix_solver_py/src/course_placement.rs`) n'a pas d'attribut `default` disponible dans
+    cette version de `#[derive(FromPyObject)]` (pyo3 0.22.6), contrairement au défaut Python de
+    `PlanningCourse.pedagogic_weight_total`."""
     return types.SimpleNamespace(
         id=id, parent_id=parent_id, subject_id=subject_id, duration_minutes=duration_minutes,
         period_mask=period_mask, week_type=week_type, teacher_ids=list(teacher_ids),
@@ -2362,6 +2366,7 @@ def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_
         all_division_ids=list(all_division_ids), leaf_classroom_ids=list(leaf_classroom_ids),
         class_part_ids=list(class_part_ids), forbid_break_overlap=forbid_break_overlap,
         original_timeslot_idx=original_timeslot_idx, timeslot_idx=timeslot_idx,
+        pedagogic_weight_total=pedagogic_weight_total,
     )
 
 
@@ -2382,6 +2387,16 @@ def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_p
         early_end_time=early_end_time, early_end_days_per_week=early_end_days_per_week,
         max_presence_days_per_week=max_presence_days_per_week, min_free_days_per_week=min_free_days_per_week,
         max_worked_am_per_week=max_worked_am_per_week, max_worked_pm_per_week=max_worked_pm_per_week,
+    )
+
+
+def _rust_division(id, max_pedagogic_weight_per_day=None, max_pedagogic_weight_per_morning=None, max_pedagogic_weight_per_afternoon=None):
+    """Construit un objet Division pour `klepsydrix_solver_py.score_course_placement` (voir
+    `_rust_ts` ci-dessus)."""
+    return types.SimpleNamespace(
+        id=id, max_pedagogic_weight_per_day=max_pedagogic_weight_per_day,
+        max_pedagogic_weight_per_morning=max_pedagogic_weight_per_morning,
+        max_pedagogic_weight_per_afternoon=max_pedagogic_weight_per_afternoon,
     )
 
 
@@ -3465,6 +3480,301 @@ def test_teacher_max_worked_pm_matches_rust_port(db_session: Session):
         [_rust_rc(0, "Teacher", teacher.id, max_worked_pm_per_week=1)],
     )
     assert breakdown_am.get("Teacher max worked afternoons per week", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_max_hours_per_day_matches_rust_port(db_session: Session):
+    """`division_max_hours_per_day` : copie structurelle exacte de `teacher_max_hours_per_day`
+    (voir `test_teacher_max_hours_per_day_matches_rust_port`), `Teacher`/`teacher_ids` remplacés
+    par `Division`/`division_ids` et `resource_type="Division"`. DIFFÉRENCE avec les tests
+    `teacher_max_hours_per_*` : `for_each(Schedule::divisions())` exige un vrai problem fact
+    `Division` (`_rust_division`), PAS seulement un id dans `division_ids` — contrairement à
+    `Teacher` (un simple `id`, jamais besoin d'un `_rust_teacher` dédié), `Division` porte aussi
+    les champs `max_pedagogic_weight_per_*` (voir domain.rs) donc un faux négatif silencieux (score
+    à 0 au lieu de l'exception attendue) si on l'omet — piège rencontré en écrivant ce test."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_MHD_RP", "name": "Div Mhd Rp", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Division", "resource_id": division.id, "max_hours_per_day": 2})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Division max hours per day"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id]) for i, c in enumerate(courses)],
+        [], [], [],
+        [_rust_rc(0, "Division", division.id, max_hours_per_day=2)],
+        [_rust_division(division.id)],
+    )
+    assert breakdown.get("Division max hours per day", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : limite non dépassée (2 cours seulement) — pas de pénalité.
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots[:2])],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id]) for i, c in enumerate(courses[:2])],
+        [], [], [],
+        [_rust_rc(0, "Division", division.id, max_hours_per_day=2)],
+        [_rust_division(division.id)],
+    )
+    assert breakdown_ok.get("Division max hours per day", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_max_hours_per_am_matches_rust_port(db_session: Session):
+    """`division_max_hours_per_am` : même fixture que `test_division_max_hours_per_day_matches_
+    rust_port`, limite distincte `max_hours_per_am` (voir `test_teacher_max_hours_per_am_matches_
+    rust_port`)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_MHAM_RP", "name": "Div Mham Rp", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Division", "resource_id": division.id, "max_hours_per_am": 2})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Division max hours per morning"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id]) for i, c in enumerate(courses)],
+        [], [], [],
+        [_rust_rc(0, "Division", division.id, max_hours_per_am=2)],
+        [_rust_division(division.id)],
+    )
+    assert breakdown.get("Division max hours per morning", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : mêmes créneaux mais après-midi — ne doit pas compter.
+    pm_timeslots = [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight + 300) for i, ts in enumerate(timeslots)]
+    _, _, breakdown_pm = score_course_placement(
+        pm_timeslots,
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id]) for i, c in enumerate(courses)],
+        [], [], [],
+        [_rust_rc(0, "Division", division.id, max_hours_per_am=2)],
+        [_rust_division(division.id)],
+    )
+    assert breakdown_pm.get("Division max hours per morning", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_max_hours_per_pm_matches_rust_port(db_session: Session):
+    """`division_max_hours_per_pm` : symétrique de `test_division_max_hours_per_am_matches_rust_
+    port`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    division = Division.create(db_session, {"code": "DIV_MHPM_RP", "name": "Div Mhpm Rp", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Division", "resource_id": division.id, "max_hours_per_pm": 2})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for minutes in (780, 810, 840):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Division max hours per afternoon"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id]) for i, c in enumerate(courses)],
+        [], [], [],
+        [_rust_rc(0, "Division", division.id, max_hours_per_pm=2)],
+        [_rust_division(division.id)],
+    )
+    assert breakdown.get("Division max hours per afternoon", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : mêmes créneaux mais matin — ne doit pas compter.
+    am_timeslots = [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight - 300) for i, ts in enumerate(timeslots)]
+    _, _, breakdown_am = score_course_placement(
+        am_timeslots,
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id]) for i, c in enumerate(courses)],
+        [], [], [],
+        [_rust_rc(0, "Division", division.id, max_hours_per_pm=2)],
+        [_rust_division(division.id)],
+    )
+    assert breakdown_am.get("Division max hours per afternoon", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_max_pedagogic_weight_per_day_matches_rust_port(db_session: Session):
+    """`division_max_pedagogic_weight_per_day` : PREMIÈRE contrainte différentielle de ce portage à
+    utiliser `ConstraintCollectors.sum()` (voir `constraints.rs::division_max_pedagogic_weight_per_
+    day` pour la découverte f64/`Eq` et la conversion "x10"). Même fixture que
+    `test_division_max_pedagogic_weight_per_day_penalizes_excess` (Python pur) : `School.max_
+    pedagogic_weight_per_day` (PAS `ResourceConstraint`) recopié sur chaque `PlanningDivision`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    school.update(db_session, {"max_pedagogic_weight_per_day": 1.0})
+    subject = db_session.query(Subject).first()
+    subject.update(db_session, {"pedagogic_weight": 2.0})
+    division = Division.create(db_session, {"code": "DIV_MPWD_RP", "name": "Div Mpwd Rp", "school_id": school.id})
+    db_session.commit()
+
+    # pedagogic_weight_total = 2.0 * (30/60) = 1.0 par cours -> 2 cours = 2.0 > limite 1.0.
+    timeslots = []
+    courses = []
+    for minutes in (480, 510):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Division max pedagogic weight per day"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id], pedagogic_weight_total=1.0) for i, c in enumerate(courses)],
+        [], [], [], [],
+        [_rust_division(division.id, max_pedagogic_weight_per_day=1.0)],
+    )
+    assert breakdown.get("Division max pedagogic weight per day", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : un seul cours (poids total 1.0, pas > limite 1.0) — pas de pénalité.
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots[:1])],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id], pedagogic_weight_total=1.0) for i, c in enumerate(courses[:1])],
+        [], [], [], [],
+        [_rust_division(division.id, max_pedagogic_weight_per_day=1.0)],
+    )
+    assert breakdown_ok.get("Division max pedagogic weight per day", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_max_pedagogic_weight_per_am_matches_rust_port(db_session: Session):
+    """`division_max_pedagogic_weight_per_am` : même fixture que `test_division_max_pedagogic_
+    weight_per_day_matches_rust_port`, limite `max_pedagogic_weight_per_morning` et créneaux du
+    matin."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    school.update(db_session, {"max_pedagogic_weight_per_morning": 1.0})
+    subject = db_session.query(Subject).first()
+    subject.update(db_session, {"pedagogic_weight": 2.0})
+    division = Division.create(db_session, {"code": "DIV_MPWAM_RP", "name": "Div Mpwam Rp", "school_id": school.id})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for minutes in (480, 510):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Division max pedagogic weight per morning"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id], pedagogic_weight_total=1.0) for i, c in enumerate(courses)],
+        [], [], [], [],
+        [_rust_division(division.id, max_pedagogic_weight_per_morning=1.0)],
+    )
+    assert breakdown.get("Division max pedagogic weight per morning", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : mêmes créneaux mais après-midi — ne doit pas compter dans "...per morning".
+    pm_timeslots = [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight + 300) for i, ts in enumerate(timeslots)]
+    _, _, breakdown_pm = score_course_placement(
+        pm_timeslots,
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id], pedagogic_weight_total=1.0) for i, c in enumerate(courses)],
+        [], [], [], [],
+        [_rust_division(division.id, max_pedagogic_weight_per_morning=1.0)],
+    )
+    assert breakdown_pm.get("Division max pedagogic weight per morning", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_division_max_pedagogic_weight_per_pm_matches_rust_port(db_session: Session):
+    """`division_max_pedagogic_weight_per_pm` : symétrique de `test_division_max_pedagogic_weight_
+    per_am_matches_rust_port`, créneaux à 780/810 (>= noon_boundary_minutes=720)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    school.update(db_session, {"max_pedagogic_weight_per_afternoon": 1.0})
+    subject = db_session.query(Subject).first()
+    subject.update(db_session, {"pedagogic_weight": 2.0})
+    division = Division.create(db_session, {"code": "DIV_MPWPM_RP", "name": "Div Mpwpm Rp", "school_id": school.id})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for minutes in (780, 810):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "division_ids": [division.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Division max pedagogic weight per afternoon"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id], pedagogic_weight_total=1.0) for i, c in enumerate(courses)],
+        [], [], [], [],
+        [_rust_division(division.id, max_pedagogic_weight_per_afternoon=1.0)],
+    )
+    assert breakdown.get("Division max pedagogic weight per afternoon", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : mêmes créneaux mais matin — ne doit pas compter dans "...per afternoon".
+    am_timeslots = [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight - 300) for i, ts in enumerate(timeslots)]
+    _, _, breakdown_am = score_course_placement(
+        am_timeslots,
+        [_rust_course(c.id, i, duration_minutes=30, division_ids=[division.id], pedagogic_weight_total=1.0) for i, c in enumerate(courses)],
+        [], [], [], [],
+        [_rust_division(division.id, max_pedagogic_weight_per_afternoon=1.0)],
+    )
+    assert breakdown_am.get("Division max pedagogic weight per afternoon", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

@@ -158,12 +158,12 @@ fn course_overlaps_break_boundary(
 }
 
 use solverforge::prelude::*;
-use solverforge::stream::collector::{collect_vec, count, CollectedVec};
+use solverforge::stream::collector::{collect_vec, count, sum, CollectedVec};
 use solverforge::stream::joiner::{equal_bi, equal_on, filtering_on};
 use solverforge::stream::relational::{operator::Pair, Leaf};
 
 use crate::course_placement::domain::{
-    ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
+    ClassPartLink, Course, Division, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
 };
 
 /// Miroir de `constraints.py::teacher_conflict` : auto-jointure de paire unique sur `Course`
@@ -1266,6 +1266,264 @@ pub fn teacher_max_worked_pm() -> impl IncrementalConstraint<Schedule, HardSoftS
         .named("Teacher max worked afternoons per week")
 }
 
+/// Miroir de `constraints.py::division_max_hours_per_day` — copie structurelle exacte de
+/// `teacher_max_hours_per_day` (même découverte d'API `group_by`/`ResourceConstraint` résolue
+/// avant regroupement, voir son docstring), `Teacher`/`teacher_ids` remplacés par
+/// `Division`/`division_ids` et `resource_type == "Division"`.
+pub fn division_max_hours_per_day() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::divisions())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |division: &Division, course: &Course| course.division_ids.contains(&division.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Division>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Division>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Division" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |division: &Division, _course: &Course, ts: &Timeslot, rc: &ResourceConstraint| {
+                (division.id, ts.day_of_week, rc.max_hours_per_day)
+            },
+            count(),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), count: &usize| match key.2 {
+            Some(max) if (*count as i64) > max => HardSoftScore::of_hard((*count as i64 - max) * 10 * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Division max hours per day")
+}
+
+/// Miroir de `constraints.py::division_max_hours_per_am` — même squelette que
+/// `division_max_hours_per_day`, `.filter()` supplémentaire sur `_is_morning(ts)` AVANT le join
+/// vers `ResourceConstraint` (même ordre que `teacher_max_hours_per_am`).
+pub fn division_max_hours_per_am() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::divisions())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |division: &Division, course: &Course| course.division_ids.contains(&division.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Division>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_division: &Division, _course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight < ts.noon_boundary_minutes
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Division>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Division" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |division: &Division, _course: &Course, ts: &Timeslot, rc: &ResourceConstraint| {
+                (division.id, ts.day_of_week, rc.max_hours_per_am)
+            },
+            count(),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), count: &usize| match key.2 {
+            Some(max) if (*count as i64) > max => HardSoftScore::of_hard((*count as i64 - max) * 10 * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Division max hours per morning")
+}
+
+/// Miroir de `constraints.py::division_max_hours_per_pm` — identique à `division_max_hours_per_am`
+/// sauf la condition de `.filter()` inversée et `rc.max_hours_per_pm`.
+pub fn division_max_hours_per_pm() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::divisions())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |division: &Division, course: &Course| course.division_ids.contains(&division.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Division>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_division: &Division, _course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight >= ts.noon_boundary_minutes
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Division>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Division" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |division: &Division, _course: &Course, ts: &Timeslot, rc: &ResourceConstraint| {
+                (division.id, ts.day_of_week, rc.max_hours_per_pm)
+            },
+            count(),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), count: &usize| match key.2 {
+            Some(max) if (*count as i64) > max => HardSoftScore::of_hard((*count as i64 - max) * 10 * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Division max hours per afternoon")
+}
+
+/// Miroir de `constraints.py::division_max_pedagogic_weight_per_day` — PREMIÈRE contrainte de ce
+/// portage à utiliser `ConstraintCollectors.sum()`. Chaîne à seulement 3 entités (`Division`,
+/// `Course`, `Timeslot` — PAS de `ResourceConstraint` ici, `max_pedagogic_weight_per_day` vit sur
+/// `Division` elle-même, voir domain.rs) : `group_by` à arité "tri" (`group_by_tri.rs` du crate),
+/// clé toujours à arité APLATIE (`Fn(&A,&B,&C) -> GK`), mais le mapper du collecteur `sum()` (comme
+/// `collect_vec` dans `teacher_only_one_half_day_per_day`) prend un SEUL tuple `(&A,&B,&C)` —
+/// même piège d'arité, vérifié avant même de compiler plutôt que redécouvert. **Découverte
+/// supplémentaire, propre à `f64`** : les deux valeurs `float` de l'original
+/// (`division.max_pedagogic_weight_per_day`, `course.pedagogic_weight_total`) ne peuvent être
+/// stockées telles quelles sur `Division`/`Course` — `#[problem_fact]`/`#[planning_entity]`
+/// dérivent `Eq` sur tout le struct (requis pour servir de clé de `group_by`/`#[planning_id]`),
+/// que `f64` n'implémente pas (confirmé par le compilateur : `E0277` à la première tentative).
+/// Converties en entier "x10" une seule fois côté binding PyO3
+/// (`max_pedagogic_weight_per_day_x10`/`pedagogic_weight_total_x10`, voir domain.rs et
+/// `course_placement.rs`), exactement comme `int(x * 10)` côté Python mais appliqué en amont
+/// plutôt qu'au point d'usage.
+pub fn division_max_pedagogic_weight_per_day() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::divisions())
+        .filter(|division: &Division| division.max_pedagogic_weight_per_day_x10.is_some())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |division: &Division, course: &Course| course.division_ids.contains(&division.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Division>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .group_by(
+            |division: &Division, _course: &Course, ts: &Timeslot| {
+                (division.id, ts.day_of_week, division.max_pedagogic_weight_per_day_x10)
+            },
+            sum(|(_division, course, _ts): (&Division, &Course, &Timeslot)| {
+                course.pedagogic_weight_total_x10
+            }),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), total_weight_x10: &i64| match key.2 {
+            // Miroir de `.penalize(HardSoftScore.of_hard(1000), lambda ...: total_weight_int -
+            // int(limit * 10))` côté Python : `of_hard(1000)` MULTIPLIÉ par l'excédent, pas
+            // ajouté — oubli corrigé après un premier essai sans `* 1000` (résultat observé par
+            // le test différentiel : `-10` au lieu de `-10000`, piège identique à celui déjà
+            // documenté pour `teacher_max_hours_per_day`, mais raté une première fois ici faute
+            // d'avoir relu ce docstring avant d'écrire cette fonction).
+            Some(limit) if *total_weight_x10 > limit => HardSoftScore::of_hard((*total_weight_x10 - limit) * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Division max pedagogic weight per day")
+}
+
+/// Miroir de `constraints.py::division_max_pedagogic_weight_per_am` — même squelette que
+/// `division_max_pedagogic_weight_per_day`, filtré sur `division.max_pedagogic_weight_per_morning`
+/// et `.filter()` supplémentaire sur `_is_morning(ts)` AVANT le `group_by`.
+pub fn division_max_pedagogic_weight_per_am() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::divisions())
+        .filter(|division: &Division| division.max_pedagogic_weight_per_morning_x10.is_some())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |division: &Division, course: &Course| course.division_ids.contains(&division.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Division>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_division: &Division, _course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight < ts.noon_boundary_minutes
+        })
+        .group_by(
+            |division: &Division, _course: &Course, ts: &Timeslot| {
+                (division.id, ts.day_of_week, division.max_pedagogic_weight_per_morning_x10)
+            },
+            sum(|(_division, course, _ts): (&Division, &Course, &Timeslot)| {
+                course.pedagogic_weight_total_x10
+            }),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), total_weight_x10: &i64| match key.2 {
+            // Miroir de `.penalize(HardSoftScore.of_hard(1000), lambda ...: total_weight_int -
+            // int(limit * 10))` côté Python : `of_hard(1000)` MULTIPLIÉ par l'excédent, pas
+            // ajouté — oubli corrigé après un premier essai sans `* 1000` (résultat observé par
+            // le test différentiel : `-10` au lieu de `-10000`, piège identique à celui déjà
+            // documenté pour `teacher_max_hours_per_day`, mais raté une première fois ici faute
+            // d'avoir relu ce docstring avant d'écrire cette fonction).
+            Some(limit) if *total_weight_x10 > limit => HardSoftScore::of_hard((*total_weight_x10 - limit) * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Division max pedagogic weight per morning")
+}
+
+/// Miroir de `constraints.py::division_max_pedagogic_weight_per_pm` — identique à `division_max_
+/// pedagogic_weight_per_am` sauf `max_pedagogic_weight_per_afternoon` et `.filter()` inversé.
+pub fn division_max_pedagogic_weight_per_pm() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::divisions())
+        .filter(|division: &Division| division.max_pedagogic_weight_per_afternoon_x10.is_some())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |division: &Division, course: &Course| course.division_ids.contains(&division.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Division>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_division: &Division, _course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight >= ts.noon_boundary_minutes
+        })
+        .group_by(
+            |division: &Division, _course: &Course, ts: &Timeslot| {
+                (division.id, ts.day_of_week, division.max_pedagogic_weight_per_afternoon_x10)
+            },
+            sum(|(_division, course, _ts): (&Division, &Course, &Timeslot)| {
+                course.pedagogic_weight_total_x10
+            }),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), total_weight_x10: &i64| match key.2 {
+            // Miroir de `.penalize(HardSoftScore.of_hard(1000), lambda ...: total_weight_int -
+            // int(limit * 10))` côté Python : `of_hard(1000)` MULTIPLIÉ par l'excédent, pas
+            // ajouté — oubli corrigé après un premier essai sans `* 1000` (résultat observé par
+            // le test différentiel : `-10` au lieu de `-10000`, piège identique à celui déjà
+            // documenté pour `teacher_max_hours_per_day`, mais raté une première fois ici faute
+            // d'avoir relu ce docstring avant d'écrire cette fonction).
+            Some(limit) if *total_weight_x10 > limit => HardSoftScore::of_hard((*total_weight_x10 - limit) * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Division max pedagogic weight per afternoon")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -1295,5 +1553,11 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         teacher_min_free_days(),
         teacher_max_worked_am(),
         teacher_max_worked_pm(),
+        division_max_hours_per_day(),
+        division_max_hours_per_am(),
+        division_max_hours_per_pm(),
+        division_max_pedagogic_weight_per_day(),
+        division_max_pedagogic_weight_per_am(),
+        division_max_pedagogic_weight_per_pm(),
     )
 }

@@ -64,8 +64,10 @@ libère tout sans risque, tout se recompile normalement derrière.
   teacher_max_hours_per_day, teacher_max_hours_per_am, teacher_max_hours_per_pm,
   teacher_only_one_half_day_per_day, teacher_late_start_limit, teacher_early_end_limit,
   teacher_max_presence_days, teacher_min_free_days, teacher_max_worked_am,
-  teacher_max_worked_pm}` — 26 contraintes RÉELLES portées, écrites avec le DSL
-  `ConstraintFactory` du vrai crate `solverforge`.
+  teacher_max_worked_pm, division_max_hours_per_day, division_max_hours_per_am,
+  division_max_hours_per_pm, division_max_pedagogic_weight_per_day,
+  division_max_pedagogic_weight_per_am, division_max_pedagogic_weight_per_pm}` — 32 contraintes
+  RÉELLES portées, écrites avec le DSL `ConstraintFactory` du vrai crate `solverforge`.
   `Timeslot`/`Preference`/`ClassPartLink`/`Teacher`/`ResourceConstraint` sont des `#[problem_fact]`
   séparés (comme les vraies `PlanningTimeslot`/`PlanningPreference`/`PlanningClassPartLink`/
   `PlanningTeacher`/`PlanningResourceConstraint` côté Python), résolus depuis `Course` via
@@ -111,12 +113,26 @@ libère tout sans risque, tout se recompile normalement derrière.
   jours avec un cours LE MATIN/APRÈS-MIDI. **Ceci clôt la famille `teacher_max_*`/`to_set`
   entière** (6 contraintes, toutes portées sans réviser le mécanisme `collect_vec` choisi pour la
   première). Compilé et vert du premier coup.
+  **`division_max_hours_per_day/am/pm`** : copie structurelle exacte de `teacher_max_hours_per_
+  day/am/pm`, `Teacher`/`teacher_ids` remplacés par un nouveau `#[problem_fact] Division`/
+  `division_ids`, `resource_type="Division"`.
+  **`division_max_pedagogic_weight_per_day/am/pm` introduisent `ConstraintCollectors.sum()`** —
+  même convention d'arité que `collect_vec` (mapper à tuple unique). **Découverte d'API propre à
+  `f64`** : `#[problem_fact]`/`#[planning_entity]` dérivent `Eq` sur tout le struct, que `f64`
+  n'implémente pas (`E0277`) — `Division.max_pedagogic_weight_per_*` et `Course.pedagogic_weight_
+  total` (tous deux `float` côté Python) sont donc stockés PRÉ-CONVERTIS en entier "x10", conversion
+  faite une seule fois côté binding PyO3 plutôt qu'au point d'usage Rust. **Deux pièges rencontrés
+  en écrivant les tests différentiels** (corrigés avant commit) : le `* 1000` manquant dans
+  `.penalize()` de la famille `sum()` (`-10` obtenu au lieu de `-10000`, même piège que `teacher_
+  max_hours_per_day` mais raté une première fois) ; et l'omission du problem fact `Division` lui-même
+  dans `score_course_placement` pour `division_max_hours_per_*` (`for_each(Schedule::divisions())`
+  en a besoin, contrairement à `Teacher` qui n'est qu'un `id`) — silencieuse, un score à `0` au lieu
+  de la pénalité attendue, PAS une erreur. **Ceci clôt la famille `division_max_*` entière** (6
+  contraintes). Compilé et vert après ces deux corrections.
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
-  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
-  d'une version antérieure de ce fichier était fausse), ~36 restantes. L'équivalent
-  `division_max_*` (même mécanisme `to_set`/`collect_vec`, remplace `teacher`/`PlanningTeacher`
-  par `division`/`PlanningDivision`) ; les contraintes `course_to_course_*`/`subject_*` dépendent
-  de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore abordées.
+  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié), ~30 restantes :
+  les contraintes `course_to_course_*`/`subject_*` dépendent de `PlanningCourseToCourseConstraint`/
+  logique chronologique, pas encore abordées.
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code

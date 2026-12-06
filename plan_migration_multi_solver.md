@@ -1071,24 +1071,54 @@ week`/`max_worked_pm_per_week`. **Ceci clôt la famille `teacher_max_*`/`to_set`
 `teacher_max_presence_days`, `teacher_min_free_days`, `teacher_max_worked_am/pm` — 6 contraintes,
 toutes portées sans réviser le mécanisme `collect_vec` choisi pour la première). Compilé et vert
 du premier coup (23/23 différentiels). Suite verte (1012 tests, 23 différentiels). **26/62
-contraintes réelles portées**, ~36 restantes : l'équivalent `division_max_*` (même mécanisme,
-remplace `teacher`/`PlanningTeacher` par `division`/`PlanningDivision`) puis `course_to_course_*`/
-`subject_*` (logique chronologique, pas encore abordée).
+contraintes réelles portées** à ce point, famille `teacher_max_*`/`to_set` close.
 
-Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
-famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
-(groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un
-équivalent `to_set`/`collect_vec` côté `solverforge`, voir `src/stream/collector/collect_vec.rs`
-du crate, pas encore utilisé dans ce portage).
+**`division_max_hours_per_day/am/pm` et `division_max_pedagogic_weight_per_day/am/pm` portées**
+— famille `division_max_*` ENTIÈRE (6 contraintes). `division_max_hours_per_day/am/pm` : copie
+structurelle exacte de `teacher_max_hours_per_day/am/pm` (même découverte `group_by`/
+`ResourceConstraint` résolue avant regroupement), `Teacher`/`teacher_ids` remplacés par
+`Division`/`division_ids` et `resource_type="Division"` — nouveau `#[problem_fact] Division` (un
+`for_each(PlanningDivision)` réel côté Python, PAS dérivable de `Course::division_ids`, même
+raisonnement que `Teacher`).
+`division_max_pedagogic_weight_per_day/am/pm` : PREMIÈRE contrainte de ce portage à utiliser
+`ConstraintCollectors.sum()` (`solverforge::stream::collector::sum`, même convention d'arité que
+`collect_vec` — mapper à tuple unique `(&A,&B,&C)`, clé de `group_by` toujours aplatie). **Découverte
+d'API majeure, propre à `f64`** : `#[problem_fact]`/`#[planning_entity]` dérivent `Eq` sur TOUT le
+struct (requis pour servir de clé de `group_by`/`#[planning_id]`), que `f64` n'implémente pas
+(`E0277` à la première tentative) — `Division.max_pedagogic_weight_per_day/morning/afternoon` et
+`Course.pedagogic_weight_total` (tous deux `float` côté Python) sont donc stockés PRÉ-CONVERTIS en
+entier "x10" (`..._x10`), conversion faite une seule fois côté binding PyO3
+(`klepsydrix_solver_py/src/course_placement.rs`) plutôt qu'au point d'usage Rust — à surveiller
+pour TOUT futur champ `float` de `constraints.py` (`max_hours_per_day` d'une division est lui un
+`int` sur `ResourceConstraint`, donc jamais concerné).
+**Deux pièges de test différentiel rencontrés en écrivant les 6 tests `matches_rust_port`** (corrigés
+avant commit, pas dans le code de production) : (1) le premier essai de `division_max_pedagogic_
+weight_per_day/am/pm` a oublié le facteur `* 1000` dans `.penalize()` (`HardSoftScore.of_hard(1000)
+` MULTIPLIE l'excédent côté Python, pas ADDITIONNÉ) — repéré par le score obtenu (`-10` au lieu de
+`-10000`), piège déjà documenté pour `teacher_max_hours_per_day` mais raté une première fois ici ;
+(2) `division_max_hours_per_day/am/pm` exige un vrai `_rust_division(...)` dans la liste `divisions`
+passée à `score_course_placement` (le `for_each(Schedule::divisions())` Rust, comme le
+`for_each(PlanningDivision)` Python, a besoin du problem fact lui-même, pas seulement d'un id dans
+`division_ids`) — son omission ne lève AUCUNE erreur, elle retourne silencieusement un score à 0 au
+lieu de l'exception attendue (repéré par `(0, 0)` au lieu de `(-10000, 0)`), contrairement à
+`Teacher` qui n'a jamais eu besoin d'un tel objet dédié dans les tests existants puisqu'un simple
+`id` suffit. Compilé et vert après ces deux corrections (29/29 différentiels). Suite verte (1018
+tests, 29 différentiels). **32/62 contraintes réelles portées**, ~30 restantes :
+`course_to_course_*`/`subject_*` (logique chronologique, dépend de
+`PlanningCourseToCourseConstraint`, pas encore abordée).
 
-Reste donc, pour COURSE_PLACEMENT : ~45 contraintes réelles. Les contraintes `course_to_course_*`/
-`subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore
-abordées. Reste aussi, toujours pas démarré : tout `classroom_assignment/` (dépend de
-COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs `solverforge_engine/*.py` avec un vrai
-`build_problem`/`run_solve` — `score_course_placement` n'est qu'une fonction de scoring ad hoc pour
-la vérification, pas l'adaptateur réel), et la vérification de la compatibilité
-`wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée dans cette session
-— voir §2.3 point 1).
+Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'est appliquée à TOUTE la
+famille `teacher_max_*`/`division_max_*` (12 contraintes au total, maintenant close) — certaines
+plus complexes (groupement par `ConstraintCollectors.to_set()`/`collect_vec`, ou `sum()`, voir
+ci-dessus).
+
+Reste donc, pour COURSE_PLACEMENT : ~39 contraintes réelles (`course_to_course_*`/`subject_*`,
+logique chronologique, pas encore abordées). Reste aussi, toujours pas démarré : tout
+`classroom_assignment/` (dépend de COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs
+`solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_course_placement` n'est
+qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification
+de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée
+dans cette session — voir §2.3 point 1).
 
 **Erreur corrigée (budget de résolution figé en dur)** : `Schedule` avait reçu un
 `#[planning_solution(..., solver_toml = "solver.toml")]` avec `seconds_spent_limit = 5` codé en dur

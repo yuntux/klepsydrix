@@ -102,6 +102,30 @@ pub struct ResourceConstraint {
     pub max_worked_pm_per_week: Option<i64>,
 }
 
+/// Miroir de la vraie `PlanningDivision` côté Python — nécessaire pour `division_max_pedagogic_
+/// weight_per_day/am/pm` (`for_each(PlanningDivision)`, PAS dérivé de `Course::division_ids`, même
+/// raisonnement que `Teacher` ci-dessus). Le champ réel (`max_pedagogic_weight_per_day/morning/
+/// afternoon`) est un `float` côté Python — en réalité une limite au niveau ÉTABLISSEMENT
+/// (`School.max_pedagogic_weight_per_day`, recopiée identique sur chaque `DivisionData` par
+/// `course_placement_common.gather_course_placement_data`, PAS un champ propre à `Division` côté
+/// BDD, voir `backend/app/models/school.py`) — mais `#[problem_fact]` dérive `Eq`/`Hash` sur TOUT
+/// le struct (nécessaire pour servir de clé de `group_by`), que `f64` n'implémente pas. Stocké ici
+/// PRÉ-CONVERTI en entier "x10" (`max_pedagogic_weight_per_day_x10`, conversion faite une seule
+/// fois côté binding PyO3 — voir `course_placement.rs` — plutôt que côté Rust à chaque usage),
+/// comme `constraints.py` le fait via `int(x * 10)`. `max_hours_per_day/am/pm` d'une division
+/// (contrainte `division_max_hours_per_day/am/pm`) ne sont PAS ici : comme pour `Teacher`, ils
+/// vivent sur la vraie `PlanningResourceConstraint` (`resource_type="Division"`), déjà portée
+/// (`ResourceConstraint` ci-dessus) — aucun nouveau champ nécessaire pour cette moitié de la
+/// famille.
+#[problem_fact]
+pub struct Division {
+    #[planning_id]
+    pub id: usize,
+    pub max_pedagogic_weight_per_day_x10: Option<i64>,
+    pub max_pedagogic_weight_per_morning_x10: Option<i64>,
+    pub max_pedagogic_weight_per_afternoon_x10: Option<i64>,
+}
+
 #[problem_fact]
 pub struct Preference {
     #[planning_id]
@@ -135,6 +159,12 @@ pub struct Course {
     pub leaf_classroom_ids: Vec<usize>,
     pub class_part_ids: Vec<usize>,
     pub forbid_break_overlap: bool,
+    // `f64` côté Python (`pedagogic_weight_total: float`), impossible ici pour la même raison que
+    // `Division::max_pedagogic_weight_per_day_x10` ci-dessus (`#[planning_entity]` dérive `Eq` sur
+    // tout `Course`, requis pour `#[planning_id]`/comparaisons internes du crate, non implémenté
+    // par `f64`) — pré-converti en entier "x10" côté binding PyO3, consommé par
+    // `division_max_pedagogic_weight_per_day/am/pm` (constraints.rs).
+    pub pedagogic_weight_total_x10: i64,
     // INDEX dans `Schedule::timeslots` (même convention que `timeslot_idx`/`Preference::
     // timeslot_idx`), PAS le `original_timeslot_id` BDD réel de l'original Python — même
     // raisonnement que `Preference::timeslot_idx` (voir plus haut) : le mapping id BDD -> index
@@ -170,6 +200,9 @@ pub struct Schedule {
 
     #[problem_fact_collection]
     pub teachers: Vec<Teacher>,
+
+    #[problem_fact_collection]
+    pub divisions: Vec<Division>,
 
     #[problem_fact_collection]
     pub resource_constraints: Vec<ResourceConstraint>,
