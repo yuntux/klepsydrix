@@ -169,11 +169,34 @@ pub struct Preference {
     #[planning_id]
     pub id: usize,
     pub resource_type: String,
-    pub resource_id: usize,
+    // `i64`, PAS `usize` : miroir exact de la vraie `PlanningPreference.resource_id: int` côté
+    // Python, qui n'est pas bornée à des entiers positifs — `classroom_group_capacity`
+    // (constraints.rs) en a besoin pour la préférence SENTINELLE injectée par `_build_course_
+    // placement_problem` (`resource_id=-1`, jamais une vraie ressource), que `usize` ne pourrait
+    // pas représenter. Les 3 contraintes `resource_preference_*` qui consomment déjà ce champ
+    // (jamais de sentinelle dans leur cas) font le cast `as usize` au point d'usage
+    // (`is_preference_violated`), sans risque : un `resource_id` négatif ne matche alors jamais
+    // aucun id réel (`usize::MAX` ou proche, par wraparound), exactement comme côté Python où
+    // `-1 in [liste d'ids réels]` est toujours `False`.
+    pub resource_id: i64,
     pub timeslot_idx: usize,
     pub preference_level: String,
     pub week_type: String,
     pub period_mask: i64,
+}
+
+/// Miroir de la vraie `PlanningGroupDemand` côté Python — SANS `id` dans l'original (comme
+/// `ClassPartLink`), `id` ajouté ici uniquement parce que `#[problem_fact]` l'exige. Nécessaire
+/// pour `classroom_group_capacity` (constraints.rs).
+#[problem_fact]
+pub struct GroupDemand {
+    #[planning_id]
+    pub id: usize,
+    pub course_id: usize,
+    pub demand_key: String,
+    pub group_id: usize,
+    pub needed_count: i64,
+    pub group_leaf_ids: Vec<usize>,
 }
 
 #[planning_entity]
@@ -250,6 +273,9 @@ pub struct Schedule {
 
     #[problem_fact_collection]
     pub course_to_course_constraints: Vec<CourseToCourseConstraint>,
+
+    #[problem_fact_collection]
+    pub group_demands: Vec<GroupDemand>,
 
     #[planning_entity_collection]
     pub courses: Vec<Course>,

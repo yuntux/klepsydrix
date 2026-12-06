@@ -11,6 +11,7 @@ solverforge::planning_model! {
     mod domain;
 
     pub use constraints::{
+        classroom_group_capacity,
         course_break_overlap, course_day_overflow, course_to_course_forbid_consecutive_mandatory,
         course_to_course_forbid_consecutive_optional, course_to_course_forbid_same_scope_mandatory,
         course_to_course_forbid_same_scope_optional, course_to_course_force_same_scope_mandatory,
@@ -31,6 +32,8 @@ solverforge::planning_model! {
         subject_group_course_order_group_after_optional,
         subject_group_course_order_group_before_mandatory,
         subject_group_course_order_group_before_optional,
+        subject_default_incompatible_same_day_base,
+        subject_default_incompatible_same_day_override_cancel,
         subject_incompatible_same_day_mandatory, subject_incompatible_same_day_optional,
         subject_incompatible_same_half_day_mandatory, subject_incompatible_same_half_day_optional,
         subject_incompatible_two_consecutive_days_mandatory,
@@ -42,7 +45,7 @@ solverforge::planning_model! {
         weeks_overlap,
     };
     pub use domain::{
-        ClassPartLink, Course, CourseToCourseConstraint, Division, Preference, ResourceConstraint,
-        Schedule, Teacher, Timeslot,
+        ClassPartLink, Course, CourseToCourseConstraint, Division, GroupDemand, Preference,
+        ResourceConstraint, Schedule, Teacher, Timeslot,
     };
 }

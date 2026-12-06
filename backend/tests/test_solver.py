@@ -2414,10 +2414,26 @@ def _rust_division(id, max_pedagogic_weight_per_day=None, max_pedagogic_weight_p
 
 def _rust_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
     """Construit un objet Preference pour `klepsydrix_solver_py.score_course_placement` (voir
-    `_rust_ts` ci-dessus)."""
+    `_rust_ts` ci-dessus). `resource_id` est un `int` Python quelconque (peut être `-1`, voir la
+    préférence SENTINELLE de `classroom_group_capacity` ci-dessous) — `timeslot_idx` reste un
+    INDEX dans la liste `timeslots` passée à `score_course_placement`, jamais négatif même pour
+    la sentinelle (côté Rust, `Preference.timeslot_idx: usize` — l'original Python utilise bien
+    `timeslot_id=-1` pour sa propre sentinelle, mais ce champ n'est jamais lu quand `resource_id
+    == -1` court-circuite le `||` du `.filter()` Rust, donc n'importe quelle valeur positive
+    convient ici)."""
     return types.SimpleNamespace(
         id=id, resource_type=resource_type, resource_id=resource_id, timeslot_idx=timeslot_idx,
         preference_level=preference_level, week_type=week_type, period_mask=period_mask,
+    )
+
+
+def _rust_group_demand(id, demand_key, group_id, needed_count, group_leaf_ids, course_id=None):
+    """Construit un objet GroupDemand pour `klepsydrix_solver_py.score_course_placement` (voir
+    `_rust_ts` ci-dessus). `course_id` : `id` du cours réutilisé par défaut (comme côté réel, où
+    `GroupDemand.course_id` pointe toujours vers un cours existant)."""
+    return types.SimpleNamespace(
+        id=id, course_id=course_id if course_id is not None else id, demand_key=demand_key,
+        group_id=group_id, needed_count=needed_count, group_leaf_ids=list(group_leaf_ids),
     )
 
 
@@ -4841,6 +4857,117 @@ def test_subject_group_course_order_group_after_optional_matches_rust_port(db_se
         [], [], [], rc,
     )
     assert breakdown_ok.get("Subject Group Course Order Group After Optional", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_subject_default_incompatible_same_day_matches_rust_port(db_session: Session):
+    """PAS de variante mandatory/optional : `subject_default_incompatible_same_day` est TOUJOURS
+    hard, et son anti-join Python ne consulte AUCUN flag/`is_optional` sur la ligne `SubjectToSubject
+    Constraint` trouvée — seule son EXISTENCE (auto-paire + division compatible) compte. Porté en
+    Rust comme DEUX `IncrementalConstraint` partageant le même nom (`subject_default_incompatible_
+    same_day_base` + `_override_cancel`, constraints.rs) — ce test vérifie le COMPORTEMENT GLOBAL
+    (leur somme, via le `score_course_placement` corrigé pour sommer par nom plutôt qu'écraser),
+    pas chacune séparément. `c1`/`c2` même sujet/semaine/jour, partageant une division — viole PAR
+    DÉFAUT (cas positif, aucune ligne `SubjectToSubjectConstraint`), puis plus du tout dès qu'une
+    ligne auto-pairée existe (cas négatif), quels que soient ses flags."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 900})
+    division = Division.create(db_session, {"code": f"DIV_DEFAULT_RP_{ts1.id}", "name": "Div Default Rp", "school_id": school.id})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True, "division_ids": [division.id]})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True, "division_ids": [division.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Subject Default Incompatible Same Day"]["hard"]
+    assert python_hard == -1000
+
+    courses = [
+        _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]),
+        _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]),
+    ]
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 900)], courses,
+        [], [], [], [],
+    )
+    assert breakdown.get("Subject Default Incompatible Same Day", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : une ligne SubjectToSubjectConstraint auto-pairée existe (aucun flag coché) —
+    # exempte la paire, quel que soit l'optionnalité.
+    SubjectToSubjectConstraint.create(db_session, {
+        "target_subject_a_id": subject.id, "target_subject_b_id": subject.id,
+    })
+    db_session.commit()
+    result_ok = explain_timetable_score(db_session, school.id)
+    python_hard_ok = result_ok["matches"]["Subject Default Incompatible Same Day"]["hard"]
+    assert python_hard_ok == 0
+
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id)]
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 900)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown_ok.get("Subject Default Incompatible Same Day", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_classroom_group_capacity_matches_rust_port(db_session: Session):
+    """Réutilise `_setup_group_capacity_scenario` (3 demandes concurrentes sur un groupe de 2
+    salles, même créneau — scénario infaisable déjà vérifié côté Python par `test_classroom_
+    group_capacity_detects_concurrent_oversubscription`, défini plus loin dans ce fichier). Côté
+    Rust : un `GroupDemand` par cours (`needed_count=1`, `group_leaf_ids` = les 2 salles du
+    groupe) + LA préférence sentinelle UNIQUE (`resource_id=-1`, voir `gather_course_placement_
+    data` : sans elle, toute demande sans préférence Unsuited applicable disparaîtrait de la
+    jointure interne classique — même piège que documenté pour `group_link_conflict`)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school, group, rooms, courses = _setup_group_capacity_scenario(db_session, room_count=2, demand_count=3, same_slot=True)
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Classroom group capacity"]["hard"]
+    assert python_hard == -1000
+
+    group_demands = [
+        _rust_group_demand(c.id, demand_key=str(c.id), group_id=group.id, needed_count=1, group_leaf_ids=[r.id for r in rooms])
+        for c in courses
+    ]
+    sentinel = _rust_pref(0, "__SENTINEL__", -1, 0, "Neutral")
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480)],
+        [_rust_course(c.id, 0, duration_minutes=30) for c in courses],
+        [sentinel], [], [], [], [], [], group_demands,
+    )
+    assert breakdown.get("Classroom group capacity", (0, 0, 0))[:2] == (python_hard, 0)
+
+
+def test_classroom_group_capacity_resolved_matches_rust_port(db_session: Session):
+    """Symétrique de `test_classroom_group_capacity_matches_rust_port` : mêmes 3 demandes sur le
+    même groupe de 2 salles, mais la 3e sur un créneau distinct (`same_slot=False`) — plus aucun
+    créneau-groupe en excès (`test_classroom_group_capacity_resolves_when_demands_spread_across_
+    slots`, côté Python)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school, group, rooms, courses = _setup_group_capacity_scenario(db_session, room_count=2, demand_count=3, same_slot=False)
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Classroom group capacity"]["hard"]
+    assert python_hard == 0
+
+    group_demands = [
+        _rust_group_demand(c.id, demand_key=str(c.id), group_id=group.id, needed_count=1, group_leaf_ids=[r.id for r in rooms])
+        for c in courses
+    ]
+    sentinel = _rust_pref(0, "__SENTINEL__", -1, 0, "Neutral")
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 2, 480)],
+        [_rust_course(c.id, 0 if i < 2 else 1, duration_minutes=30) for i, c in enumerate(courses)],
+        [sentinel], [], [], [], [], [], group_demands,
+    )
+    assert breakdown.get("Classroom group capacity", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

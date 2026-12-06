@@ -1218,9 +1218,68 @@ que mirrorer `constraints.py` tel quel) — `weekly_order`/`max_separation` sont
 dans l'UI (`backend/app/models/constraint.py`, labels "Ordre hebdomadaire (A/B)"/"Espacement
 maximum") qui, en l'état, n'ont AUCUN effet sur le solveur réel.
 
-Reste donc, pour COURSE_PLACEMENT : ~6 contraintes réelles non portées, toutes documentées
-ci-dessus (1 anti-join, 4 arité-7, 1 `Classroom group capacity`). Reste aussi, toujours pas démarré :
-`classroom_assignment/` (dépend de COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs
+**Tentative de résorption des 6 contraintes non portées (session suivante)** : sur demande
+explicite ("relance la boucle sur les 6 contraintes non encore portées"), investigation
+approfondie de chacune plutôt que de les laisser documentées telles quelles.
+
+**2 sur 6 effectivement portées** :
+- **`Classroom group capacity` (57/62)** — PAS bloquée par une limitation d'API, juste par la
+  complexité (sous-estimée au moment de la documenter comme un "gap"). Nouveau problem fact
+  `GroupDemand` (miroir de `PlanningGroupDemand`, comme `ClassPartLink` sans `id` réel côté
+  Python). Jointure à 4 entités (`GroupDemand`/`Course`/`Timeslot`/`Preference`) avant un
+  `group_by` par `group_id`, collecteur `collect_vec` projetant des valeurs SCALAIRES
+  (`GroupCapacityRow`, nouveau struct Rust ordinaire, pas un problem fact) plutôt que les entités
+  elles-mêmes. Le cœur de l'algorithme (`_cluster_group_capacity_excess` : union-find + calcul
+  d'excès par cluster de créneaux qui se chevauchent) est porté en Rust PUR
+  (`cluster_group_capacity_excess`), zéro dépendance au DSL `ConstraintFactory` — juste de
+  l'algorithmique classique, structure par structure. **Découverte en cours de route** :
+  `Preference.resource_id` (domain.rs) était `usize`, mais la vraie `PlanningPreference.
+  resource_id` côté Python est un `int` NON borné — la préférence SENTINELLE catch-all de ce
+  constraint (`resource_id=-1`, injectée par `gather_course_placement_data` pour qu'une demande
+  sans préférence Unsuited applicable ne disparaisse pas de la jointure) ne pouvait donc pas être
+  représentée. Corrigé en élargissant le champ à `i64` (impact sur les 2 AUTRES contraintes qui le
+  consomment déjà, `resource_preference_*`/`leaf_classroom_unsuited` : un simple cast `as usize`
+  au point d'usage, sans risque — un id négatif ne matche jamais aucun id réel).
+- **`subject_default_incompatible_same_day` (58/62)** — confirmé qu'un VRAI anti-join après une
+  jointure à 2+ entités n'existe pas dans `solverforge-scoring` 0.32.0 (investigation exhaustive :
+  `if_exists`/`if_not_exists` n'existe QUE sur `UniConstraintStream`, dont le constructeur exige un
+  `CollectionExtract` STATIQUE sur `Schedule`, jamais le résultat d'un `.join()` ;
+  `BiConstraintStream::project()` matérialise bien une paire en une ligne synthétique, mais
+  UNIQUEMENT pour un self-join ultérieur contre LE MÊME type projeté via `ProjectedJoinTarget`,
+  jamais pour réintégrer le système `for_each`/`.join()` à entités hétérogènes — donc pas une
+  "réduction d'arité" généralisable). Contournée par une DÉCOMPOSITION mathématique en DEUX
+  `IncrementalConstraint` partageant le MÊME `.named()` : `_base` pénalise toute paire qualifiante
+  en ignorant l'override, `_override_cancel` RÉCOMPENSE (`*.reward()`) d'un montant égal et
+  opposé chaque paire qui a un override correspondant — annulation exacte. Cette équivalence
+  mathématique avec un vrai anti-join dépend d'une hypothèse EXPLICITÉE dans le code
+  (`subject_default_incompatible_same_day_override_cancel`, constraints.rs) : le
+  `UniqueConstraint('target_subject_a_id', 'target_subject_b_id')` de `SubjectToSubjectConstraint`
+  (`backend/app/models/constraint.py`) garantit qu'il existe AU PLUS une ligne d'override par
+  sujet auto-pairé, donc `_override_cancel` ne peut jamais récompenser deux fois la même paire (ce
+  qui romprait l'équivalence, un anti-join étant booléen, pas un comptage). `score_course_
+  placement` (`klepsydrix_solver_py/src/course_placement.rs`) a dû sommer les scores par nom
+  (`fold` plutôt que `.collect()` direct dans un `HashMap`) pour ne pas perdre silencieusement
+  l'une des deux entrées au nom dupliqué — première fois que ce portage introduit délibérément
+  deux contraintes Rust de même nom, documenté comme tel.
+
+**4 sur 6 restent bloquées, confirmé après recherche approfondie, pas de solution trouvée** :
+`subject_group_course_order_group_before_or_after_{mandatory,optional}` et leur variante
+`_fortnight` — nécessitent 3 `Course` + leurs 3 `Timeslot` résolus + 1 `ResourceConstraint` = 7
+entités jointes simultanément (`_is_not_chronologically_before` appelée sur 3 paires différentes
+parmi {c1,c2,c3}, chacune ayant besoin de son propre `Timeslot` résolu pour `day_of_week`/
+`minutes_from_midnight` — aucune de ces valeurs n'est dupliquée sur `Course` lui-même, c'est une
+PlanningVariable qui change pendant la résolution). L'arité maximale du crate est 5 ("penta") ;
+la piste de la "réduction d'arité via projection" (`BiConstraintStream::project()`) a été
+examinée en détail ce cycle et ne s'applique PAS à ce cas (voir le paragraphe `Classroom group
+capacity`/`subject_default_incompatible_same_day` ci-dessus) — aucune autre piste identifiée dans
+cette version du crate (0.32.0 : pas de `hexa_stream.rs`/`hepta_stream.rs`, le système `bi/tri/
+quad/penta_stream` est généré par une macro qui s'arrête à 5). Ces 4 contraintes restent donc
+**les seules contraintes réelles de COURSE_PLACEMENT non portées** (58/62 portées, 4 restantes).
+
+Reste donc, pour COURSE_PLACEMENT : 4 contraintes réelles non portées (les 4 `group_before_or_
+after`/`fortnight` ci-dessus, bloquées par l'arité maximale du crate — aucune autre piste connue
+à ce stade). Reste aussi, toujours pas démarré : `classroom_assignment/` (dépend de COURSE_
+PLACEMENT terminé), §2.1.b (les adaptateurs
 `solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_course_placement` n'est
 qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification
 de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée

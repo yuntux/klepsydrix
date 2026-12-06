@@ -180,17 +180,7 @@ libère tout sans risque, tout se recompile normalement derrière.
   is_full_class`). Nouveau helper `courses_match_rc_divisions`. Même squelette "penta" (5 entités :
   `c1`/`c2`/`t1`/`t2`/`rc`) que `course_to_course_*`, réutilisant les helpers chronologiques déjà
   portés — zéro nouveau problem fact, seulement des champs ajoutés à `ResourceConstraint`/`Course`.
-  **Trois lacunes documentées, non portées** : `subject_default_incompatible_same_day` (anti-join
-  `if_not_exists`, qui n'existe que sur `UniConstraintStream` dans ce crate, jamais sur un stream
-  Bi+) ; `subject_group_course_order_group_before_or_after_*`/`_fortnight_*` (4 contraintes, 3
-  `Course`+3 `Timeslot`+1 `ResourceConstraint` = 7 entités, au-delà de l'arité max "penta"=5) ;
-  **`Classroom group capacity`** — découverte en réconciliant le compte 62 via `diff` entre les
-  noms Python (`as_constraint`) et Rust (`named`) : ce n'est PAS une contrainte `subject_*`, elle
-  appartient à la famille des contraintes dures portée il y a plusieurs sessions mais avait été
-  sautée sans être documentée comme un gap — le "~22 restantes" des sessions précédentes
-  additionnait 21 `subject_*` + cette contrainte, jamais 22 `subject_*`. Nécessite un nouveau
-  problem fact `GroupDemand` (jamais porté) et le port de `_cluster_group_capacity_excess`
-  (bin-packing de capacité de salle), traité séparément de `subject_*` (complexité différente).
+  **Trois lacunes identifiées à ce stade** (voir plus bas : 2 des 3 finalement résorbées).
   **Bug Python pré-existant, sans rapport avec ce portage** : `subject_weekly_order_*`/`subject_
   max_separation_successive_days_*` (4 contraintes) comparent des littéraux MAJUSCULES
   (`"B_BEFORE_A"`/`"SUCCESSIVE_DAYS"`) alors que `WeeklyOrderEnum`/`MaxSeparationEnum`
@@ -200,9 +190,40 @@ libère tout sans risque, tout se recompile normalement derrière.
   non-déclenchement ET, sans comparaison à l'oracle, que la logique portée correspond au texte
   source si on lui passe le littéral exact (voir `test_subject_weekly_order_mandatory_matches_
   rust_port`, `test_solver.py`) — signalement séparé à prévoir côté produit, hors périmètre ici.
+- ✅ **`classroom_group_capacity` (57/62) + `subject_default_incompatible_same_day` (58/62)** —
+  2 des 3 lacunes précédentes finalement résorbées (sur demande explicite de réexaminer les 6
+  contraintes non portées). `classroom_group_capacity` n'était PAS bloquée par une limitation du
+  crate, juste plus complexe : nouveau problem fact `GroupDemand`, jointure à 4 entités (`GroupDemand`/
+  `Course`/`Timeslot`/`Preference`) suivie d'un `group_by` par `group_id` avec `collect_vec`
+  projetant des valeurs scalaires (`GroupCapacityRow`, struct Rust ordinaire) plutôt que les
+  entités, puis `cluster_group_capacity_excess` : l'union-find de `_cluster_group_capacity_excess`
+  porté en Rust pur, zéro dépendance au DSL. **Découverte en cours de route** : `Preference.
+  resource_id` était `usize`, mais la vraie `PlanningPreference.resource_id` est un `int` Python
+  non borné — la préférence SENTINELLE catch-all de cette contrainte (`resource_id=-1`) ne
+  pouvait pas être représentée. Élargi en `i64` (impact sans risque sur `resource_preference_*`/
+  `leaf_classroom_unsuited`, qui le consommaient déjà : simple cast `as usize` au point d'usage).
+  `subject_default_incompatible_same_day` confirmé bloquée pour un VRAI anti-join après jointure
+  à 2+ entités (investigation exhaustive de `solverforge-scoring` 0.32.0 : `if_exists`/`if_not_
+  exists` n'existe QUE sur `UniConstraintStream`, dont le constructeur exige un `CollectionExtract`
+  STATIQUE sur `Schedule`, jamais le résultat d'un `.join()` ; `BiConstraintStream::project()`
+  matérialise une paire en ligne synthétique, mais UNIQUEMENT pour un self-join ultérieur contre
+  LE MÊME type projeté via `ProjectedJoinTarget` — pas une "réduction d'arité" généralisable).
+  Contournée par une décomposition en DEUX `IncrementalConstraint` de même nom : `_base` pénalise
+  toute paire qualifiante en ignorant l'override, `_override_cancel` récompense (`.reward()`) d'un
+  montant égal et opposé chaque paire ayant un override — équivalence mathématique qui repose sur
+  le `UniqueConstraint('target_subject_a_id', 'target_subject_b_id')` de `SubjectToSubjectConstraint`
+  (au plus une ligne d'override par sujet auto-pairé, donc jamais de double-annulation). `score_
+  course_placement` a dû sommer les scores par nom (`fold`, pas `.collect()` direct) pour ne pas
+  perdre silencieusement l'une des deux entrées au nom dupliqué — première fois que ce portage
+  introduit deux contraintes Rust de même nom.
+- ⏳ Les 4 variantes `subject_group_course_order_group_before_or_after_*`/`_fortnight_*` restent
+  bloquées, confirmé après recherche approfondie (même piste "réduction d'arité via projection"
+  examinée et écartée ci-dessus) : 3 `Course`+3 `Timeslot`+1 `ResourceConstraint` = 7 entités,
+  au-delà de l'arité max "penta"=5 du crate (0.32.0 n'a pas de `hexa_stream.rs`/`hepta_stream.rs`).
+  Ce sont désormais **les SEULES contraintes réelles de COURSE_PLACEMENT non portées**.
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
-  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié), ~6 restantes, toutes
-  documentées ci-dessus (1 anti-join, 4 arité-7, 1 `Classroom group capacity`).
+  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié), **58/62 portées**,
+  4 restantes (les `group_before_or_after`/`fortnight` ci-dessus).
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code

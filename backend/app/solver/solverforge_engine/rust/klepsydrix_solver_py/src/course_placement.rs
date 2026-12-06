@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use klepsydrix_solver_core::course_placement::{
-    ClassPartLink, Course, CourseToCourseConstraint, Division, Preference, ResourceConstraint,
-    Schedule, Teacher, Timeslot,
+    ClassPartLink, Course, CourseToCourseConstraint, Division, GroupDemand, Preference,
+    ResourceConstraint, Schedule, Teacher, Timeslot,
 };
 use solverforge::analyze;
 
@@ -47,7 +47,9 @@ impl From<PyTimeslot> for Timeslot {
 struct PyPreference {
     id: usize,
     resource_type: String,
-    resource_id: usize,
+    // `i64`, PAS `usize` — voir le commentaire de `Preference::resource_id` dans `domain.rs`
+    // (sentinelle `-1` de `classroom_group_capacity`).
+    resource_id: i64,
     timeslot_idx: usize,
     preference_level: String,
     week_type: String,
@@ -64,6 +66,30 @@ impl From<PyPreference> for Preference {
             preference_level: p.preference_level,
             week_type: p.week_type,
             period_mask: p.period_mask,
+        }
+    }
+}
+
+/// Miroir PyO3 de la vraie `PlanningGroupDemand` — voir `domain.rs::GroupDemand`.
+#[derive(FromPyObject)]
+struct PyGroupDemand {
+    id: usize,
+    course_id: usize,
+    demand_key: String,
+    group_id: usize,
+    needed_count: i64,
+    group_leaf_ids: Vec<usize>,
+}
+
+impl From<PyGroupDemand> for GroupDemand {
+    fn from(d: PyGroupDemand) -> Self {
+        GroupDemand {
+            id: d.id,
+            course_id: d.course_id,
+            demand_key: d.demand_key,
+            group_id: d.group_id,
+            needed_count: d.needed_count,
+            group_leaf_ids: d.group_leaf_ids,
         }
     }
 }
@@ -279,7 +305,7 @@ impl From<PyCourseToCourseConstraint> for CourseToCourseConstraint {
 /// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
 /// = un ajout nommé, jamais un décalage de position à répercuter partout).
 #[pyfunction]
-#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new(), divisions=Vec::new(), course_to_course_constraints=Vec::new()))]
+#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new(), divisions=Vec::new(), course_to_course_constraints=Vec::new(), group_demands=Vec::new()))]
 fn score_course_placement(
     timeslots: Vec<PyTimeslot>,
     courses: Vec<PyCourse>,
@@ -289,6 +315,7 @@ fn score_course_placement(
     resource_constraints: Vec<PyResourceConstraint>,
     divisions: Vec<PyDivision>,
     course_to_course_constraints: Vec<PyCourseToCourseConstraint>,
+    group_demands: Vec<PyGroupDemand>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
     let preferences = preferences.into_iter().map(Preference::from).collect();
@@ -300,18 +327,28 @@ fn score_course_placement(
         .into_iter()
         .map(CourseToCourseConstraint::from)
         .collect();
+    let group_demands = group_demands.into_iter().map(GroupDemand::from).collect();
     let courses = courses.into_iter().map(Course::from).collect();
     let schedule = Schedule {
         timeslots, preferences, class_part_links, teachers, divisions, resource_constraints,
-        course_to_course_constraints, courses,
+        course_to_course_constraints, group_demands, courses,
         score: None,
     };
     let analysis = analyze(&schedule);
-    let breakdown = analysis
-        .constraints
-        .into_iter()
-        .map(|c| (c.name, (c.score.hard(), c.score.soft(), c.match_count)))
-        .collect();
+    // `fold`, PAS `.collect()` direct : `subject_default_incompatible_same_day` (constraints.rs)
+    // est portée comme DEUX `IncrementalConstraint` Rust distincts partageant le MÊME `.named()`
+    // (une pénalité "de base" + une récompense d'annulation en cas d'override — voir son docstring
+    // pour la justification complète). Un `.collect()` naïf vers `HashMap` écraserait silencieusement
+    // la première entrée par la seconde (clé dupliquée) au lieu de sommer leurs scores — jamais un
+    // souci pour les 55 autres contraintes (noms tous uniques), mais une vraie régression pour
+    // celle-ci spécifiquement si on n'y prend pas garde.
+    let mut breakdown: HashMap<String, (i64, i64, usize)> = HashMap::new();
+    for c in analysis.constraints {
+        let entry = breakdown.entry(c.name).or_insert((0, 0, 0));
+        entry.0 += c.score.hard();
+        entry.1 += c.score.soft();
+        entry.2 += c.match_count;
+    }
     (analysis.score.hard(), analysis.score.soft(), breakdown)
 }
 

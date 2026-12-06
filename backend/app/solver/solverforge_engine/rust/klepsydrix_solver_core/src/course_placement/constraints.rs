@@ -107,12 +107,16 @@ fn courses_share_teacher(c1_teacher_ids: &[usize], c2_teacher_ids: &[usize]) -> 
 /// reproduite à l'identique, pas simplifiée/omise.
 fn is_preference_violated(
     resource_type: &str,
-    resource_id: usize,
+    // `i64`, PAS `usize` depuis que `Preference.resource_id` l'est (voir domain.rs) — jamais
+    // négatif en pratique pour les 3 appelants de cette fonction (`resource_preference_*`),
+    // seule la préférence sentinelle de `classroom_group_capacity` (jamais passée ici) l'est.
+    resource_id: i64,
     course_id: usize,
     course_teacher_ids: &[usize],
     course_division_ids: &[usize],
     course_non_teaching_staff_ids: &[usize],
 ) -> bool {
+    let resource_id = resource_id as usize;
     match resource_type {
         "Teacher" => course_teacher_ids.contains(&resource_id),
         "Classroom" => false,
@@ -175,8 +179,8 @@ use solverforge::stream::joiner::{equal_bi, equal_on, filtering_on};
 use solverforge::stream::relational::{operator::Pair, Leaf};
 
 use crate::course_placement::domain::{
-    ClassPartLink, Course, CourseToCourseConstraint, Division, Preference, ResourceConstraint,
-    Schedule, Teacher, Timeslot,
+    ClassPartLink, Course, CourseToCourseConstraint, Division, GroupDemand, Preference,
+    ResourceConstraint, Schedule, Teacher, Timeslot,
 };
 
 /// Miroir de `constraints.py::teacher_conflict` : auto-jointure de paire unique sur `Course`
@@ -399,7 +403,10 @@ pub fn leaf_classroom_unsuited() -> impl IncrementalConstraint<Schedule, HardSof
                 && periods_overlap(course.period_mask, pref.period_mask)
         })
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
-            course.leaf_classroom_ids.contains(&pref.resource_id)
+            // `pref.resource_id: i64` depuis `classroom_group_capacity` (sentinelle `-1`, voir
+            // domain.rs) — jamais négatif ici (`preference_level == "Unsuited"` filtré juste
+            // au-dessus exclut la ligne sentinelle), cast sans risque.
+            course.leaf_classroom_ids.contains(&(pref.resource_id as usize))
         })
         .penalize(HardSoftScore::of_hard(1000))
         .named("Leaf classroom unsuited")
@@ -2850,16 +2857,306 @@ pub fn subject_group_course_order_group_after_optional() -> impl IncrementalCons
         .named("Subject Group Course Order Group After Optional")
 }
 
+/// Miroir de `constraints.py::subject_default_incompatible_same_day` — PAS un anti-join direct :
+/// `if_exists`/`if_not_exists` n'existe QUE sur `UniConstraintStream` (1 entité, construit par
+/// `for_each`) dans `solverforge-scoring` 0.32.0 (`existence_target.rs`, vérifié exhaustivement :
+/// la clé droite ne peut être qu'un `CollectionExtract` statique sur `Schedule`, jamais le résultat
+/// d'un `.join()` ; `BiConstraintStream::project()` matérialise bien une paire en une ligne
+/// synthétique mais UNIQUEMENT pour un self-join ultérieur via `ProjectedJoinTarget`, pas pour
+/// réintégrer le système `for_each`/`if_exists` de `UniConstraintStream`). Décomposé ici en DEUX
+/// `IncrementalConstraint` partageant le MÊME `.named()` :
+/// 1. `_base` : pénalise TOUTE paire (c1, c2) de même sujet/semaine/jour partageant une division,
+///    EN IGNORANT l'existence d'un override (`_courses_share_division`/`_share_reference_period`,
+///    sans jointure vers `ResourceConstraint` du tout).
+/// 2. `_override_cancel` : RÉCOMPENSE (`*.reward()`) d'un montant ÉGAL ET OPPOSÉ chaque paire qui, en
+///    plus, a un override correspondant (même jointure que `subject_incompatible_same_day_*` vers
+///    `ResourceConstraint`), annulant exactement la pénalité de base pour ces paires-là.
+/// Mathématiquement équivalent à l'anti-join Python SEULEMENT parce que `SubjectToSubjectConstraint`
+/// porte un `UniqueConstraint('target_subject_a_id', 'target_subject_b_id')` (`backend/app/models/
+/// constraint.py`) : pour un sujet A auto-pairé (A==B, seul cas pertinent ici puisque `c1.subject_id
+/// == c2.subject_id` est déjà imposé par le premier `.join()`), il existe AU PLUS UNE ligne
+/// d'override — `_override_cancel` ne peut donc jamais récompenser DEUX FOIS la même paire (ce qui
+/// casserait l'équivalence avec un vrai anti-join, dont la sémantique booléenne ignore le nombre de
+/// matches). `score_course_placement` (`klepsydrix_solver_py/src/course_placement.rs`) a dû
+/// sommer les scores par nom plutôt que `.collect()` naïvement dans un `HashMap` (qui aurait
+/// silencieusement écrasé l'une des deux entrées) — voir son commentaire.
+pub fn subject_default_incompatible_same_day_base() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|c: &Course| c.timeslot_idx.is_some() && c.subject_id.is_some())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, t1: &Timeslot, t2: &Timeslot| {
+            c1.id < c2.id
+                && courses_share_division(&c1.all_division_ids, &c2.all_division_ids)
+                && share_reference_period(c1, c2, t1, t2, "DAY", None)
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Subject Default Incompatible Same Day")
+}
+
+/// Voir `subject_default_incompatible_same_day_base` ci-dessus pour la justification complète —
+/// annule ("récompense") la pénalité de base pour les paires qui ont un override correspondant.
+pub fn subject_default_incompatible_same_day_override_cancel() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|c: &Course| c.timeslot_idx.is_some() && c.subject_id.is_some())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |_row: &Pair<
+                    Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                    Leaf<'_, Timeslot>,
+                >,
+                 rc: &Leaf<'_, ResourceConstraint>| rc.entity.resource_type == "Subject",
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, t1: &Timeslot, t2: &Timeslot, rc: &ResourceConstraint| {
+            c1.id < c2.id
+                && courses_share_division(&c1.all_division_ids, &c2.all_division_ids)
+                && share_reference_period(c1, c2, t1, t2, "DAY", None)
+                && courses_match_rc_divisions(c1, c2, rc)
+                && c1.subject_id == Some(rc.resource_id)
+                && c2.subject_id == rc.target_subject_b_id
+        })
+        .reward(HardSoftScore::of_hard(1000))
+        .named("Subject Default Incompatible Same Day")
+}
+
+/// Une ligne de `rows` (groupe de `classroom_group_capacity` ci-dessous) — valeurs SCALAIRES
+/// projetées depuis `(GroupDemand, Course, Timeslot, Preference)`, jamais les entités elles-mêmes
+/// (même discipline que `collect_vec` partout ailleurs : un `Collector` ne peut pas retourner de
+/// référence à vie liée à l'itération). `demand_key`/`group_leaf_ids` sont dupliqués sur CHAQUE
+/// ligne d'une même demande (une ligne par `Preference` jointe, voir le docstring de
+/// `classroom_group_capacity`) — `cluster_group_capacity_excess` les dé-duplique par
+/// `demand_key`, exactement comme `by_demand_key` côté Python.
+struct GroupCapacityRow {
+    demand_key: String,
+    needed_count: i64,
+    group_leaf_ids: Vec<usize>,
+    day_of_week: i64,
+    week_type: String,
+    period_mask: i64,
+    minutes_from_midnight: i64,
+    duration_minutes: i64,
+    // `None` pour la ligne sentinelle (`Preference.resource_id == -1`), `Some(leaf_id)` pour une
+    // vraie préférence Unsuited applicable.
+    unsuited_leaf_id: Option<usize>,
+}
+
+/// Miroir de `constraints.py::_cluster_group_capacity_excess` — union-find pur, zéro dépendance
+/// au crate `solverforge` (aucune ligne ici n'est un "constraint stream", juste de l'algo). Le
+/// commentaire du Python documente déjà l'algorithme en détail (spikes `spike_group_capacity.py`/
+/// `spike_group_capacity_unsuited_3way.py`) — reproduit tel quel, structure par structure :
+/// `by_demand_key` (dé-duplication par ligne-préférence), `entries`/`parent` (union-find),
+/// `overlap` (même 4 conditions que `_courses_overlap_in_time` + jour/semaine/période), `clusters`
+/// (somme des `needed_count`, union des salles exclues), puis l'excès par cluster.
+fn cluster_group_capacity_excess(rows: &CollectedVec<GroupCapacityRow>) -> i64 {
+    let Some(first) = rows.iter().next() else {
+        return 0;
+    };
+    let total_leaf_rooms = first.group_leaf_ids.len() as i64;
+
+    struct Entry {
+        needed_count: i64,
+        day_of_week: i64,
+        week_type: String,
+        period_mask: i64,
+        minutes_from_midnight: i64,
+        duration_minutes: i64,
+        unsuited: std::collections::HashSet<usize>,
+    }
+
+    let mut by_demand_key: std::collections::HashMap<&str, Entry> = std::collections::HashMap::new();
+    for row in rows.iter() {
+        let entry = by_demand_key.entry(row.demand_key.as_str()).or_insert_with(|| Entry {
+            needed_count: row.needed_count,
+            day_of_week: row.day_of_week,
+            week_type: row.week_type.clone(),
+            period_mask: row.period_mask,
+            minutes_from_midnight: row.minutes_from_midnight,
+            duration_minutes: row.duration_minutes,
+            unsuited: std::collections::HashSet::new(),
+        });
+        if let Some(leaf_id) = row.unsuited_leaf_id {
+            entry.unsuited.insert(leaf_id);
+        }
+    }
+
+    let entries: Vec<Entry> = by_demand_key.into_values().collect();
+    let n = entries.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut x = x;
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    let overlap = |a: &Entry, b: &Entry| -> bool {
+        if a.day_of_week != b.day_of_week {
+            return false;
+        }
+        if !weeks_overlap(&a.week_type, &b.week_type) {
+            return false;
+        }
+        if !periods_overlap(a.period_mask, b.period_mask) {
+            return false;
+        }
+        courses_overlap_in_time(
+            Some(a.minutes_from_midnight), a.duration_minutes,
+            Some(b.minutes_from_midnight), b.duration_minutes,
+        )
+    };
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if overlap(&entries[i], &entries[j]) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+
+    let mut clusters: std::collections::HashMap<usize, (i64, std::collections::HashSet<usize>)> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        let root = find(&mut parent, i);
+        let cluster = clusters.entry(root).or_insert_with(|| (0, std::collections::HashSet::new()));
+        cluster.0 += entries[i].needed_count;
+        for &u in entries[i].unsuited.iter() {
+            cluster.1.insert(u);
+        }
+    }
+
+    let mut excess = 0i64;
+    for (needed, unsuited) in clusters.values() {
+        let available = total_leaf_rooms - unsuited.len() as i64;
+        if *needed > available {
+            excess += 1;
+        }
+    }
+    excess
+}
+
+/// Miroir de `constraints.py::classroom_group_capacity` — jointure à 4 entités (`GroupDemand`,
+/// `Course`, `Timeslot`, `Preference`) avant le `group_by`. `p.timeslot_id == c.timeslot.id`
+/// (Python) devient `c.timeslot_idx == Some(p.timeslot_idx)` directement sur les deux INDEX déjà
+/// disponibles (`Timeslot::index` n'est pas nécessaire ici, juste `t.day_of_week`/`t.minutes_
+/// from_midnight` pour peupler `GroupCapacityRow`, utilisés plus tard par `cluster_group_
+/// capacity_excess` — PAS pour la comparaison d'égalité elle-même, structurellement déjà garantie
+/// par l'`equal_on` qui résout `t` depuis `c.timeslot_idx`). La préférence SENTINELLE (`resource_id
+/// == -1`, voir `domain.rs::Preference::resource_id`) est incluse dans le `filtering_on` EXACTEMENT
+/// comme le `Joiners.filtering` Python (`p.resource_id == -1 or (...)`) — sans elle, une demande
+/// sans aucune préférence Unsuited applicable disparaîtrait de la jointure (jointure interne
+/// classique = perte de lignes), cassant le calcul de `needed_count`/`cluster` pour ce groupe.
+pub fn classroom_group_capacity() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::group_demands())
+        .join((
+            Schedule::courses(),
+            equal_bi(|d: &GroupDemand| d.course_id, |c: &Course| c.id),
+        ))
+        .filter(|_d: &GroupDemand, c: &Course| c.timeslot_idx.is_some())
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, GroupDemand>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::preferences(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, GroupDemand>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 p: &Leaf<'_, Preference>| {
+                    p.entity.resource_id == -1
+                        || (p.entity.resource_type == "Classroom"
+                            && p.entity.preference_level == "Unsuited"
+                            && row.left.left.entity.group_leaf_ids.contains(&(p.entity.resource_id as usize))
+                            && row.left.right.entity.timeslot_idx == Some(p.entity.timeslot_idx)
+                            && weeks_overlap(&row.left.right.entity.week_type, &p.entity.week_type)
+                            && periods_overlap(row.left.right.entity.period_mask, p.entity.period_mask))
+                },
+            ),
+        ))
+        .group_by(
+            |d: &GroupDemand, _c: &Course, _ts: &Timeslot, _p: &Preference| d.group_id,
+            collect_vec(|(d, c, ts, p): (&GroupDemand, &Course, &Timeslot, &Preference)| GroupCapacityRow {
+                demand_key: d.demand_key.clone(),
+                needed_count: d.needed_count,
+                group_leaf_ids: d.group_leaf_ids.clone(),
+                day_of_week: ts.day_of_week,
+                week_type: c.week_type.clone(),
+                period_mask: c.period_mask,
+                minutes_from_midnight: ts.minutes_from_midnight,
+                duration_minutes: c.duration_minutes,
+                unsuited_leaf_id: if p.resource_id == -1 { None } else { Some(p.resource_id as usize) },
+            }),
+        )
+        .penalize(|_group_id: &usize, rows: &CollectedVec<GroupCapacityRow>| {
+            let excess = cluster_group_capacity_excess(rows);
+            // Miroir de `.penalize(HardSoftScore.of_hard(1000), lambda ...: excess)` — MULTIPLIE,
+            // ne s'ajoute pas (même convention que partout ailleurs dans ce portage).
+            HardSoftScore::of_hard(excess * 1000)
+        })
+        .named("Classroom group capacity")
+}
+
 /// **Non portées, délibérément** (voir plan_migration_multi_solver.md/README.md pour le détail
 /// complet des limitations de `solverforge` rencontrées) :
-/// - `subject_default_incompatible_same_day` — nécessite un VRAI anti-join (`if_not_exists`) après
-///   une jointure à 2 entités (`Course`×`Course`) ; `if_exists`/`if_not_exists` n'existe QUE sur
-///   `UniConstraintStream` (1 entité) dans `solverforge-scoring` 0.32.0 (`existence_target.rs`),
-///   jamais sur `BiConstraintStream`+.
 /// - `subject_group_course_order_group_before_or_after_{mandatory,optional}` et leur variante
 ///   `_fortnight` (4 contraintes) — nécessitent 3 `Course` + leurs 3 `Timeslot` résolus + 1
 ///   `ResourceConstraint` = 7 entités jointes simultanément ; l'arité maximale du crate est 5
-///   ("penta", voir `course_to_course_*` plus haut), dépassée de 2.
+///   ("penta", voir `course_to_course_*` plus haut), dépassée de 2 — confirmé qu'il n'existe PAS
+///   de mécanisme de "réduction d'arité" via projection pour ce cas (`BiConstraintStream::
+///   project()` ne permet qu'un self-join ultérieur contre LE MÊME type projeté, pas une
+///   réintégration dans le système `for_each`/`.join()` à entités hétérogènes). Ce sont désormais
+///   les SEULES contraintes réelles de COURSE_PLACEMENT non portées.
 /// `impl_constraint_set_for_tuple!` (crate `solverforge-scoring`, `api/constraint_set/tuple.rs`)
 /// n'est instancié QUE pour des tuples de taille 1 à 32 (`C0`..`C31`) — dépassé pour la première
 /// fois par cette famille (32 contraintes avant `course_to_course_*`, + 8 ici = 40). Un tuple de
@@ -2931,6 +3228,9 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
             subject_group_course_order_group_before_optional(),
             subject_group_course_order_group_after_mandatory(),
             subject_group_course_order_group_after_optional(),
+            subject_default_incompatible_same_day_base(),
+            subject_default_incompatible_same_day_override_cancel(),
+            classroom_group_capacity(),
         ),
     )
 }
