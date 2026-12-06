@@ -258,14 +258,12 @@ libère tout sans risque, tout se recompile normalement derrière.
   dossiers) : nulle part ailleurs que `uni_stream/base.rs`.
 - ✅ **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle
   Timefold.**
-- 🔶 **CLASSROOM_ASSIGNMENT (`room_constraints.py`, 13 contraintes) : premier lot de 9/13 porté et
-  vérifié** — `unassigned_room_assignment_penalty`, `room_conflict_between_assignments` (SANS
-  `hierarchy_overlap`, délibérément — deux enfants d'un même cours composé DOIVENT être en conflit
-  normal ici), `room_conflict_with_fixed_booking`, `room_capacity_hard`, `room_preference_hard`/
-  `_soft_penalty`/`_soft_reward`, `teacher_preferred_classroom_reward`/`division_preferred_
-  classroom_reward`. Restent les 4 `teacher/division_room_continuity_*` (nécessitent un portage de
-  `_count_room_continuity_breaks`, plus le contournement `if_not_exists` déjà établi côté
-  `subject_default_incompatible_same_day`, probablement doublé). Oracle vérifié via `SolutionManager
+- ✅ **CLASSROOM_ASSIGNMENT (`room_constraints.py`, 13 contraintes) : 13/13 portées et vérifiées
+  contre l'oracle Timefold.** Premier lot (9) : `unassigned_room_assignment_penalty`,
+  `room_conflict_between_assignments` (SANS `hierarchy_overlap`, délibérément — deux enfants d'un
+  même cours composé DOIVENT être en conflit normal ici), `room_conflict_with_fixed_booking`,
+  `room_capacity_hard`, `room_preference_hard`/`_soft_penalty`/`_soft_reward`, `teacher_preferred_
+  classroom_reward`/`division_preferred_classroom_reward`. Oracle vérifié via `SolutionManager
   .explain` sur un `PlanningRoomTimetable` construit en mémoire (pas de `calculate_*_heatmap` pour
   ce domaine, voir `classroom_assignment_adapter.py`), pas `calculate_course_heatmap`.
   **Nouveauté de domaine** : `RoomAssignment.classroom_idx` est la première `#[planning_variable]`
@@ -273,6 +271,16 @@ libère tout sans risque, tout se recompile normalement derrière.
   sur l'entité elle-même) — confirmé nativement supporté en lisant `docs/modeling.md` du crate
   ("Scalar variables") et le mécanisme de génération exact dans `solverforge-macros-0.32.0/src/
   planning_entity/scalar_variable.rs` (`provider_is_entity_field`).
+  Second lot (4, continuité) : `teacher/division_room_continuity_penalty` (`_count_room_continuity_
+  breaks` porté en algorithme Rust pur, `.join(OptimizationSettings)` SANS `Joiners` devenu une
+  jointure `equal_bi` à CLÉ CONSTANTE — `Bi::group_by` n'existe que pour un plan d'égalité, jamais
+  pour un cross-join par prédicat). `teacher/division_room_continuity_with_fixed_booking` : le
+  double `if_not_exists` Python s'est révélé PLUS profond qu'une simple paire base/cancel (risque
+  de double-comptage si les deux bloqueurs existent ensemble) — résolu par une DÉCOMPOSITION PAR
+  INCLUSION-EXCLUSION en 4 `IncrementalConstraint` partageant le même `.named()` : `_base` −
+  `_cancel_other_assignment` − `_cancel_other_booking` + `_add_back`, chaque terme annulant/
+  repénalisant un BOOLÉEN groupé par paire, pas un compte brut. Vérifié par un test couvrant
+  explicitement les 4 combinaisons de bloqueurs contre l'oracle Timefold réel.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code
   Python qui implémenterait le contrat `SolverEngine` côté SolverForge, avec un vrai `build_problem`
   branché sur `course_placement_common.gather_course_placement_data`, et un vrai `run_solve` via

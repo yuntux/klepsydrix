@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use klepsydrix_solver_core::classroom_assignment::{
-    Classroom, FixedRoomBooking, Preference, RoomAssignment, Schedule,
+    Classroom, FixedRoomBooking, Preference, RoomAssignment, RoomOptimizationSettings, Schedule,
 };
 use solverforge::analyze;
 
@@ -34,6 +34,8 @@ struct PyFixedRoomBooking {
     duration_minutes: i64,
     week_type: String,
     period_mask: i64,
+    teacher_ids: Vec<usize>,
+    division_ids: Vec<usize>,
 }
 
 impl From<PyFixedRoomBooking> for FixedRoomBooking {
@@ -46,7 +48,22 @@ impl From<PyFixedRoomBooking> for FixedRoomBooking {
             duration_minutes: b.duration_minutes,
             week_type: b.week_type,
             period_mask: b.period_mask,
+            teacher_ids: b.teacher_ids,
+            division_ids: b.division_ids,
         }
+    }
+}
+
+/// Miroir PyO3 de `klepsydrix_solver_core::classroom_assignment::RoomOptimizationSettings`.
+#[derive(FromPyObject)]
+struct PyRoomOptimizationSettings {
+    id: usize,
+    optimize_target: String,
+}
+
+impl From<PyRoomOptimizationSettings> for RoomOptimizationSettings {
+    fn from(s: PyRoomOptimizationSettings) -> Self {
+        RoomOptimizationSettings { id: s.id, optimize_target: s.optimize_target }
     }
 }
 
@@ -91,6 +108,8 @@ struct PyRoomAssignment {
     teacher_preferred_classroom_ids: Vec<usize>,
     division_preferred_classroom_ids: Vec<usize>,
     effective_headcount: Option<i64>,
+    teacher_ids: Vec<usize>,
+    division_ids: Vec<usize>,
     candidate_classroom_idxs: Vec<usize>,
     classroom_idx: Option<usize>,
 }
@@ -108,29 +127,41 @@ impl From<PyRoomAssignment> for RoomAssignment {
             teacher_preferred_classroom_ids: a.teacher_preferred_classroom_ids,
             division_preferred_classroom_ids: a.division_preferred_classroom_ids,
             effective_headcount: a.effective_headcount,
+            teacher_ids: a.teacher_ids,
+            division_ids: a.division_ids,
             candidate_classroom_idxs: a.candidate_classroom_idxs,
             classroom_idx: a.classroom_idx,
         }
     }
 }
 
-/// Score un `Schedule` CLASSROOM_ASSIGNMENT (premier lot de 9 contraintes, voir
+/// Score un `Schedule` CLASSROOM_ASSIGNMENT (les 13 contraintes réelles, voir
 /// `klepsydrix_solver_core::classroom_assignment::define_room_constraints`) — même démarche que
 /// `score_course_placement` (`course_placement.rs`), même format de retour
-/// `(hard_total, soft_total, par_contrainte)`.
+/// `(hard_total, soft_total, par_contrainte)`. `optimization_settings` : défaut vide comme les
+/// autres listes (PAS la défense "toujours exactement une instance" du docstring Python de
+/// `PlanningRoomOptimizationSettings` — c'est une contrainte du futur `build_problem` réel, §2.1.b,
+/// pas de cet oracle de test) : une liste vide fait simplement disparaître toute ligne de la
+/// jointure à clé constante (`domain.rs`), donc les 9 contraintes du premier lot (aucune n'en
+/// dépend) restent inchangées pour les tests déjà écrits qui n'en passent pas.
 #[pyfunction]
-#[pyo3(signature = (assignments, classrooms=Vec::new(), fixed_bookings=Vec::new(), preferences=Vec::new()))]
+#[pyo3(signature = (assignments, classrooms=Vec::new(), fixed_bookings=Vec::new(), preferences=Vec::new(), optimization_settings=Vec::new()))]
 fn score_classroom_assignment(
     assignments: Vec<PyRoomAssignment>,
     classrooms: Vec<PyClassroom>,
     fixed_bookings: Vec<PyFixedRoomBooking>,
     preferences: Vec<PyPreference>,
+    optimization_settings: Vec<PyRoomOptimizationSettings>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let classrooms = classrooms.into_iter().map(Classroom::from).collect();
     let fixed_bookings = fixed_bookings.into_iter().map(FixedRoomBooking::from).collect();
     let preferences = preferences.into_iter().map(Preference::from).collect();
+    let optimization_settings = optimization_settings.into_iter().map(RoomOptimizationSettings::from).collect();
     let assignments = assignments.into_iter().map(RoomAssignment::from).collect();
-    let schedule = Schedule { classrooms, fixed_bookings, preferences, assignments, score: None };
+    let schedule = Schedule {
+        classrooms, fixed_bookings, preferences, optimization_settings, assignments,
+        score: None,
+    };
     let analysis = analyze(&schedule);
     let mut breakdown: HashMap<String, (i64, i64, usize)> = HashMap::new();
     for c in analysis.constraints {

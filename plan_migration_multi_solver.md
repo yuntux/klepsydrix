@@ -1326,19 +1326,42 @@ une extension manquée.**
 
 **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle Timefold.**
 
-**CLASSROOM_ASSIGNMENT (`room_constraints.py`, 13 contraintes au total) : démarré — premier lot de
-9/13 porté et vérifié.** Portées : `unassigned_room_assignment_penalty`, `room_conflict_between_
+**CLASSROOM_ASSIGNMENT (`room_constraints.py`, 13 contraintes) : 13/13 portées et vérifiées contre
+l'oracle Timefold.** Premier lot (9) : `unassigned_room_assignment_penalty`, `room_conflict_between_
 assignments` (délibérément SANS `hierarchy_overlap`, contrairement à `leaf_classroom_conflict` côté
 COURSE_PLACEMENT — voir son docstring dans `constraints.rs`/`room_constraints.py` : deux enfants
 d'un même cours composé DOIVENT être en conflit normal, c'est ce qui les force vers des salles
 distinctes), `room_conflict_with_fixed_booking`, `room_capacity_hard`, `room_preference_hard`/
 `room_preference_soft_penalty`/`room_preference_soft_reward`, `teacher_preferred_classroom_reward`/
-`division_preferred_classroom_reward`. Restent : la famille `teacher_room_continuity_*`/
-`division_room_continuity_*` (4 contraintes — nécessitent le portage de `_count_room_continuity_
-breaks`, un algorithme PYTHON pur analogue à l'union-find déjà porté pour `classroom_group_capacity`,
-ET le même contournement `if_not_exists`-uni-stream-seulement déjà établi pour `subject_default_
-incompatible_same_day`, probablement DOUBLÉ puisque `teacher/division_room_continuity_with_fixed_
-booking` chaînent DEUX anti-joins distincts).
+`division_preferred_classroom_reward`.
+
+Second lot (4, famille continuité) : `teacher_room_continuity_penalty`/`division_room_continuity_
+penalty` — `_count_room_continuity_breaks` porté en algorithme Rust pur (même esprit que l'union-
+find de `classroom_group_capacity`), et `.join(PlanningRoomOptimizationSettings)` Python (SANS
+`Joiners`, un vrai produit cartésien contre un fait TOUJOURS unique) devenu une jointure `equal_bi`
+à CLÉ CONSTANTE (`|_| ()`) — technique "cross join via clé constante" nécessaire parce que `Bi::
+group_by` n'existe QUE pour un plan de jointure `BiUnaryPlan` (issu d'une égalité), jamais pour le
+résultat d'un cross-join par prédicat (`(UniConstraintStream, prédicat), confirmé dans `cross_bi_
+stream/base.rs`.
+
+`teacher_room_continuity_with_fixed_booking`/`division_room_continuity_with_fixed_booking` :
+confirmée la prévision du double anti-join (`if_not_exists` x2 côté Python), ET le contournement
+s'est révélé plus profond qu'une simple duplication du motif `_base`/`_override_cancel` déjà établi
+pour `subject_default_incompatible_same_day` — un double anti-join n'est PAS une simple paire
+base/cancel (risque de double-comptage si les deux bloqueurs existent simultanément). Résolu par
+DÉCOMPOSITION PAR INCLUSION-EXCLUSION en 4 `IncrementalConstraint` Rust partageant le même
+`.named()` : `_base` (pénalise toute paire candidate) − `_cancel_other_assignment` (annule si un
+AUTRE `RoomAssignment` existe entre la paire) − `_cancel_other_booking` (annule si une AUTRE
+`FixedRoomBooking` existe entre la paire) + `_add_back` (repénalise les paires qui ont LES DEUX
+sortes de bloqueur, pour compenser leur double annulation). Chaque terme "annule"/"repénalise" un
+BOOLÉEN (groupé par paire `(a.id, b.id)`, poids constant par clé de groupe présente — PAS le compte
+brut de bloqueurs trouvés), vérifié par un test différentiel couvrant explicitement les 4 cas
+(aucun bloqueur, un seul de chaque sorte, les deux à la fois) contre l'oracle Timefold réel — ce
+dernier cas aurait révélé un bug de double-comptage si la décomposition avait été fausse.
+**Piège rencontré en écrivant ces tests, pas dans le port lui-même** : un "bloqueur" partageant par
+erreur le MÊME professeur/division que la réservation fixe forme lui-même une SECONDE paire
+candidate non annulée (faussant l'assertion vers la valeur non-annulée) — corrigé en donnant au
+bloqueur un identifiant de personne DISTINCT de celui partagé par la paire testée.
 
 Nouveauté de domaine notable : `RoomAssignment.classroom_idx` est la PREMIÈRE `#[planning_variable]`
 de ce portage à plage de valeurs PROPRE À CHAQUE ENTITÉ (`candidate_classroom_idxs: Vec<usize>`,

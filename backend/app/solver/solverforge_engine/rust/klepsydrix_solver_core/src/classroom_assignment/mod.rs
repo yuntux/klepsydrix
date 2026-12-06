@@ -9,10 +9,21 @@ solverforge::planning_model! {
     mod domain;
 
     pub use constraints::{
-        division_preferred_classroom_reward, room_capacity_hard,
+        division_preferred_classroom_reward, division_room_continuity_penalty,
+        division_room_continuity_with_fixed_booking_add_back,
+        division_room_continuity_with_fixed_booking_base,
+        division_room_continuity_with_fixed_booking_cancel_other_assignment,
+        division_room_continuity_with_fixed_booking_cancel_other_booking, room_capacity_hard,
         room_conflict_between_assignments, room_conflict_with_fixed_booking, room_preference_hard,
         room_preference_soft_penalty, room_preference_soft_reward, rooms_overlap,
-        teacher_preferred_classroom_reward, unassigned_room_assignment_penalty,
+        teacher_preferred_classroom_reward, teacher_room_continuity_penalty,
+        teacher_room_continuity_with_fixed_booking_add_back,
+        teacher_room_continuity_with_fixed_booking_base,
+        teacher_room_continuity_with_fixed_booking_cancel_other_assignment,
+        teacher_room_continuity_with_fixed_booking_cancel_other_booking,
+        unassigned_room_assignment_penalty,
     };
-    pub use domain::{Classroom, FixedRoomBooking, Preference, RoomAssignment, Schedule};
+    pub use domain::{
+        Classroom, FixedRoomBooking, Preference, RoomAssignment, RoomOptimizationSettings, Schedule,
+    };
 }

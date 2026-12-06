@@ -3,11 +3,25 @@
 //! une à une une fois COURSE_PLACEMENT intégralement validé en Rust (plan_migration_multi_solver.md
 //! §2.2 point 5).
 //!
-//! **Portage délibérément incomplet pour l'instant** : seuls les champs nécessaires aux 9
-//! premières contraintes portées (constraints.rs) existent — `PlanningRoomOptimizationSettings`
-//! et les champs `course_id`/`teacher_ids`/`division_ids` de `PlanningRoomAssignment`, nécessaires
-//! seulement à la famille `teacher_room_continuity_*`/`division_room_continuity_*` (Phase 2, pas
-//! encore portée), restent absents (même discipline que `course_placement/domain.rs`).
+//! **Portage délibérément incomplet pour l'instant** : seuls les champs nécessaires aux
+//! contraintes déjà portées (constraints.rs) existent — `course_id` de `PlanningRoomAssignment`
+//! (jamais consommé par aucune des 13 contraintes, write-back uniquement) reste absent, même
+//! discipline que `course_placement/domain.rs`.
+//!
+//! `RoomOptimizationSettings` (Phase 2, famille `*_room_continuity_*`) est un fait GARANTI unique
+//! dans `Schedule::optimization_settings()` (voir le docstring Python de `PlanningRoomOptimization
+//! Settings` : une assertion défensive à la construction du problème empêche une liste vide). Pour
+//! le lire depuis un flux déjà construit sur `RoomAssignment` (et au-delà), ce portage utilise une
+//! jointure `equal_bi` à CLÉ CONSTANTE (`|_| ()`) — technique standard de "cross join via clé
+//! constante" (l'équivalent SQL de `JOIN b ON 1=1`) : chaque ligne du côté gauche matche l'unique
+//! fait côté droit, peu importe ses propres champs, SANS introduire de dépendance au jour/
+//! professeur/division. Nécessaire parce que `.join(PlanningRoomOptimizationSettings)` côté Python
+//! (Timefold, SANS `Joiners`) est un vrai produit cartésien inconditionnel — `solverforge` n'expose
+//! cette forme QUE via un joiner explicite, jamais un "join sans condition" à l'état brut (vérifié :
+//! `(UniConstraintStream, predicate)` existe bien pour un cross join explicite, mais son résultat
+//! ne supporte PAS `.group_by()` ensuite — seul `BiUnaryPlan` issu d'un `equal`/`equal_bi` le
+//! supporte, voir `cross_bi_stream/base.rs` — d'où le choix d'une clé constante plutôt que d'un
+//! prédicat toujours vrai).
 //!
 //! `Preference` est dupliqué ici plutôt que réutilisé depuis `course_placement::domain::Preference`
 //! (bien que Python importe littéralement la MÊME `PlanningPreference` dans les deux fichiers,
@@ -55,13 +69,15 @@ pub struct Classroom {
     pub capacity: Option<i64>,
 }
 
-/// Miroir PARTIEL de la vraie `PlanningFixedRoomBooking` côté Python — `teacher_ids`/
-/// `division_ids` de l'original absents (nécessaires seulement à `teacher_room_continuity_with_
-/// fixed_booking`/`division_room_continuity_with_fixed_booking`, Phase 2 pas encore portée).
+/// Miroir de la vraie `PlanningFixedRoomBooking` côté Python.
 #[problem_fact]
 pub struct FixedRoomBooking {
     // Synthétique, absent de l'original Python (comme `ClassPartLink.id` côté `course_placement`)
-    // — `#[problem_fact]` exige un `#[planning_id]`.
+    // — `#[problem_fact]` exige un `#[planning_id]`. Utilisé comme moitié de clé de groupe par
+    // `teacher_room_continuity_with_fixed_booking`/`division_room_continuity_with_fixed_booking`
+    // (constraints.rs) : l'original Python n'a pas besoin d'identité propre à une `PlanningFixedRoom
+    // Booking` (jamais comparée par égalité), mais le groupement par PAIRE (a.id, b.id) de ce
+    // portage en a besoin.
     #[planning_id]
     pub id: usize,
     pub classroom_idx: usize,
@@ -70,6 +86,18 @@ pub struct FixedRoomBooking {
     pub duration_minutes: i64,
     pub week_type: String,
     pub period_mask: i64,
+    pub teacher_ids: Vec<usize>,
+    pub division_ids: Vec<usize>,
+}
+
+/// Miroir de la vraie `PlanningRoomOptimizationSettings` côté Python — voir le commentaire de
+/// module ci-dessus pour la jointure "clé constante" utilisée pour l'atteindre depuis les flux
+/// `RoomAssignment`. `id` synthétique, même raisonnement que `FixedRoomBooking.id`.
+#[problem_fact]
+pub struct RoomOptimizationSettings {
+    #[planning_id]
+    pub id: usize,
+    pub optimize_target: String,
 }
 
 /// Dupliqué de `course_placement::domain::Preference` (voir commentaire de module ci-dessus pour
@@ -112,6 +140,10 @@ pub struct RoomAssignment {
     pub teacher_preferred_classroom_ids: Vec<usize>,
     pub division_preferred_classroom_ids: Vec<usize>,
     pub effective_headcount: Option<i64>,
+    // Nécessaires pour la famille `*_room_continuity_*` (constraints.rs) — absents des 9 premières
+    // contraintes portées.
+    pub teacher_ids: Vec<usize>,
+    pub division_ids: Vec<usize>,
 
     // Plage de valeurs PROPRE À CETTE ENTITÉ (voir commentaire de module) — PAS
     // `Schedule::classrooms()` dans son intégralité.
@@ -131,6 +163,9 @@ pub struct Schedule {
 
     #[problem_fact_collection]
     pub preferences: Vec<Preference>,
+
+    #[problem_fact_collection]
+    pub optimization_settings: Vec<RoomOptimizationSettings>,
 
     #[planning_entity_collection]
     pub assignments: Vec<RoomAssignment>,

@@ -6488,13 +6488,20 @@ def _rust_classroom(id, capacity=None):
     return types.SimpleNamespace(id=id, capacity=capacity)
 
 
-def _rust_booking(id, classroom_idx, day_of_week, minutes_from_midnight, duration_minutes, week_type="W", period_mask=0):
+def _rust_booking(id, classroom_idx, day_of_week, minutes_from_midnight, duration_minutes, week_type="W", period_mask=0,
+                   teacher_ids=(), division_ids=()):
     """Construit un objet FixedRoomBooking pour `score_classroom_assignment`."""
     return types.SimpleNamespace(
         id=id, classroom_idx=classroom_idx, day_of_week=day_of_week,
         minutes_from_midnight=minutes_from_midnight, duration_minutes=duration_minutes,
         week_type=week_type, period_mask=period_mask,
+        teacher_ids=list(teacher_ids), division_ids=list(division_ids),
     )
+
+
+def _rust_room_settings(id, optimize_target):
+    """Construit un objet RoomOptimizationSettings pour `score_classroom_assignment`."""
+    return types.SimpleNamespace(id=id, optimize_target=optimize_target)
 
 
 def _rust_room_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
@@ -6510,7 +6517,7 @@ def _rust_room_pref(id, resource_type, resource_id, timeslot_idx, preference_lev
 def _rust_assignment(id, day_of_week, minutes_from_midnight, duration_minutes=60, week_type="W", period_mask=0,
                       timeslot_idx=0, classroom_idx=None, candidate_classroom_idxs=(),
                       teacher_preferred_classroom_ids=(), division_preferred_classroom_ids=(),
-                      effective_headcount=None):
+                      effective_headcount=None, teacher_ids=(), division_ids=()):
     """Construit un objet RoomAssignment pour `score_classroom_assignment`."""
     return types.SimpleNamespace(
         id=id, day_of_week=day_of_week, minutes_from_midnight=minutes_from_midnight,
@@ -6520,6 +6527,7 @@ def _rust_assignment(id, day_of_week, minutes_from_midnight, duration_minutes=60
         teacher_preferred_classroom_ids=list(teacher_preferred_classroom_ids),
         division_preferred_classroom_ids=list(division_preferred_classroom_ids),
         effective_headcount=effective_headcount,
+        teacher_ids=list(teacher_ids), division_ids=list(division_ids),
     )
 
 
@@ -6785,6 +6793,186 @@ def test_teacher_and_division_preferred_classroom_reward_matches_rust_port(db_se
         classrooms=[_rust_classroom(0), _rust_classroom(1)],
     )
     assert breakdown_division.get("Division preferred classroom reward", (0, 0, 0))[:2] == (0, python_soft_div)
+
+
+def test_teacher_and_division_room_continuity_penalty_matches_rust_port(db_session: Session):
+    """`teacher_room_continuity_penalty`/`division_room_continuity_penalty` — `.join(PlanningRoom
+    OptimizationSettings)` côté Python (SANS `Joiners`, un vrai produit cartésien puisque cette
+    liste contient toujours exactement une instance) devient côté Rust une jointure `equal_bi` à
+    CLÉ CONSTANTE (voir le commentaire de module de `domain.rs` pour la justification complète)."""
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import (
+        PlanningRoomAssignment, PlanningRoomOptimizationSettings, PlanningRoomTimetable,
+    )
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room_a = PlanningClassroom(id=0, name="A")
+    room_b = PlanningClassroom(id=1, name="B")
+    settings_teacher = PlanningRoomOptimizationSettings(optimize_target="TEACHER")
+
+    # a1 (480-540) puis a2 (600-660) : vrais voisins (pas de chevauchement), salles différentes
+    # -> 1 "break", multiplié par 10 (optimize_target == "TEACHER").
+    a1 = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, teacher_ids=[1], candidate_classrooms=[room_a, room_b], classroom=room_a)
+    a2 = PlanningRoomAssignment(id=2, course_id=2, day_of_week=1, minutes_from_midnight=600, duration_minutes=60, teacher_ids=[1], candidate_classrooms=[room_a, room_b], classroom=room_b)
+    solution = PlanningRoomTimetable(classrooms=[room_a, room_b], assignments=[a1, a2], optimization_settings=[settings_teacher])
+    python_soft = _room_assignment_matches(solution).get("Teacher room continuity", (0, 0))[1]
+    assert python_soft == -10
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], teacher_ids=[1]),
+         _rust_assignment(2, 1, 600, classroom_idx=1, candidate_classroom_idxs=[0, 1], teacher_ids=[1])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+        optimization_settings=[_rust_room_settings(1, "TEACHER")],
+    )
+    assert breakdown.get("Teacher room continuity", (0, 0, 0))[:2] == (0, python_soft)
+
+    # Cas négatif : même salle pour les deux -- aucun déplacement, aucune pénalité.
+    a2_same_room = PlanningRoomAssignment(id=2, course_id=2, day_of_week=1, minutes_from_midnight=600, duration_minutes=60, teacher_ids=[1], candidate_classrooms=[room_a, room_b], classroom=room_a)
+    solution_same_room = PlanningRoomTimetable(classrooms=[room_a, room_b], assignments=[a1, a2_same_room], optimization_settings=[settings_teacher])
+    assert _room_assignment_matches(solution_same_room).get("Teacher room continuity", (0, 0))[1] == 0
+
+    _, _, breakdown_same_room = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], teacher_ids=[1]),
+         _rust_assignment(2, 1, 600, classroom_idx=0, candidate_classroom_idxs=[0, 1], teacher_ids=[1])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+        optimization_settings=[_rust_room_settings(1, "TEACHER")],
+    )
+    assert breakdown_same_room.get("Teacher room continuity", (0, 0, 0))[:2] == (0, 0)
+
+    # Pendant Division : mêmes données mais `division_ids`/`optimize_target="DIVISION"`.
+    settings_division = PlanningRoomOptimizationSettings(optimize_target="DIVISION")
+    d1 = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, division_ids=[1], candidate_classrooms=[room_a, room_b], classroom=room_a)
+    d2 = PlanningRoomAssignment(id=2, course_id=2, day_of_week=1, minutes_from_midnight=600, duration_minutes=60, division_ids=[1], candidate_classrooms=[room_a, room_b], classroom=room_b)
+    solution_division = PlanningRoomTimetable(classrooms=[room_a, room_b], assignments=[d1, d2], optimization_settings=[settings_division])
+    python_soft_div = _room_assignment_matches(solution_division).get("Division room continuity", (0, 0))[1]
+    assert python_soft_div == -10
+
+    _, _, breakdown_division = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], division_ids=[1]),
+         _rust_assignment(2, 1, 600, classroom_idx=1, candidate_classroom_idxs=[0, 1], division_ids=[1])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+        optimization_settings=[_rust_room_settings(1, "DIVISION")],
+    )
+    assert breakdown_division.get("Division room continuity", (0, 0, 0))[:2] == (0, python_soft_div)
+
+
+def test_teacher_room_continuity_with_fixed_booking_matches_rust_port(db_session: Session):
+    """`teacher_room_continuity_with_fixed_booking` — porté en Rust via DÉCOMPOSITION par
+    inclusion-exclusion sur les deux anti-joins Python (A = existe un AUTRE `RoomAssignment` entre
+    la paire, B = existe un AUTRE `FixedRoomBooking` entre la paire), voir le commentaire de section
+    de `constraints.rs` pour la formule complète. Les 4 scénarios ci-dessous couvrent exactement les
+    4 termes de cette décomposition : aucun bloqueur (`_base` seul), bloqueur `RoomAssignment` seul
+    (`_cancel_other_assignment` annule), bloqueur `FixedRoomBooking` seul (`_cancel_other_booking`
+    annule), LES DEUX bloqueurs à la fois (`_add_back` doit compenser la double annulation -- c'est
+    le cas qui aurait révélé un bug d'double-comptage si la décomposition était fausse)."""
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import (
+        PlanningRoomAssignment, PlanningFixedRoomBooking, PlanningRoomOptimizationSettings, PlanningRoomTimetable,
+    )
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room_a = PlanningClassroom(id=0, name="A")
+    room_b = PlanningClassroom(id=1, name="B")
+    settings = PlanningRoomOptimizationSettings(optimize_target="TEACHER")
+    # a (480-540) et b (600-660, FIXÉE) : partagent le professeur 1, pas de chevauchement, salles
+    # différentes -> paire candidate. Le "trou" entre les deux est [540, 600). `a` porte AUSSI le
+    # professeur 2 (PAS partagé par `b`) : `other_a` (le bloqueur du scénario 2) ne partage QUE ce
+    # professeur 2 avec `a`, jamais le professeur 1 avec `b` -- sinon `other_a` formerait lui-même
+    # une SECONDE paire candidate avec `b` (puisqu'il ne chevauche pas non plus `b`, salle
+    # différente), non annulée par aucun bloqueur, et fausserait l'assertion "plus de pénalité"
+    # (constaté empiriquement : l'oracle Timefold rendait encore -10, PAS un bug du port Rust).
+    a = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, teacher_ids=[1, 2], candidate_classrooms=[room_a, room_b], classroom=room_a)
+    b = PlanningFixedRoomBooking(classroom_id=room_b.id, day_of_week=1, minutes_from_midnight=600, duration_minutes=60, week_type="W", period_mask=0, teacher_ids=[1])
+
+    def _matches(assignments, bookings):
+        solution = PlanningRoomTimetable(classrooms=[room_a, room_b], fixed_bookings=bookings, assignments=assignments, optimization_settings=[settings])
+        return _room_assignment_matches(solution).get("Teacher room continuity with fixed booking", (0, 0))[1]
+
+    def _rust_breakdown(assignments, bookings):
+        _, _, breakdown = score_classroom_assignment(
+            assignments, classrooms=[_rust_classroom(0), _rust_classroom(1)], fixed_bookings=bookings,
+            optimization_settings=[_rust_room_settings(1, "TEACHER")],
+        )
+        return breakdown.get("Teacher room continuity with fixed booking", (0, 0, 0))[:2]
+
+    rust_a = _rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], teacher_ids=[1, 2])
+    rust_b = _rust_booking(1, 1, 1, 600, 60, teacher_ids=[1])
+
+    # (1) Aucun bloqueur dans le trou [540, 600) -- la paire est pénalisée (×10, TEACHER).
+    python_soft_none = _matches([a], [b])
+    assert python_soft_none == -10
+    assert _rust_breakdown([rust_a], [rust_b]) == (0, python_soft_none)
+
+    # (2) Bloqueur = un AUTRE RoomAssignment (other_a, 560-580, professeur 2 UNIQUEMENT, assigné)
+    # dans le trou -- la paire n'est plus pénalisée.
+    other_a = PlanningRoomAssignment(id=3, course_id=3, day_of_week=1, minutes_from_midnight=560, duration_minutes=20, teacher_ids=[2], candidate_classrooms=[room_a], classroom=room_a)
+    rust_other_a = _rust_assignment(3, 1, 560, duration_minutes=20, classroom_idx=0, candidate_classroom_idxs=[0], teacher_ids=[2])
+    python_soft_assignment_blocker = _matches([a, other_a], [b])
+    assert python_soft_assignment_blocker == 0
+    assert _rust_breakdown([rust_a, rust_other_a], [rust_b]) == (0, 0)
+
+    # (3) Bloqueur = une AUTRE FixedRoomBooking (other_b, 560-580, professeur 1, MÊME salle que `a`
+    # -- exclue par `_pair_different_room` de toute candidature indépendante avec `a`) dans le
+    # trou -- même effet.
+    other_b = PlanningFixedRoomBooking(classroom_id=room_a.id, day_of_week=1, minutes_from_midnight=560, duration_minutes=20, week_type="W", period_mask=0, teacher_ids=[1])
+    rust_other_b = _rust_booking(2, 0, 1, 560, 20, teacher_ids=[1])
+    python_soft_booking_blocker = _matches([a], [b, other_b])
+    assert python_soft_booking_blocker == 0
+    assert _rust_breakdown([rust_a], [rust_b, rust_other_b]) == (0, 0)
+
+    # (4) LES DEUX bloqueurs à la fois -- toujours pas pénalisée (ni -10 ni, si la décomposition
+    # était fausse, +10 par sur-correction de `_add_back`).
+    python_soft_both_blockers = _matches([a, other_a], [b, other_b])
+    assert python_soft_both_blockers == 0
+    assert _rust_breakdown([rust_a, rust_other_a], [rust_b, rust_other_b]) == (0, 0)
+
+
+def test_division_room_continuity_with_fixed_booking_matches_rust_port(db_session: Session):
+    """Pendant, côté `division_ids`/`"DIVISION"`, de `test_teacher_room_continuity_with_fixed_
+    booking_matches_rust_port` -- ne revérifie que le cas de base et le cas des deux bloqueurs
+    simultanés (le code est une copie structurelle exacte, champ par champ)."""
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import (
+        PlanningRoomAssignment, PlanningFixedRoomBooking, PlanningRoomOptimizationSettings, PlanningRoomTimetable,
+    )
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room_a = PlanningClassroom(id=0, name="A")
+    room_b = PlanningClassroom(id=1, name="B")
+    settings = PlanningRoomOptimizationSettings(optimize_target="DIVISION")
+    # Voir le commentaire du pendant Teacher (`test_teacher_room_continuity_with_fixed_booking_
+    # matches_rust_port`) pour la raison des deux divisions sur `a` : `other_a` ne doit partager
+    # QUE la division 2 avec `a`, jamais la division 1 avec `b`, sous peine de former lui-même une
+    # seconde paire candidate avec `b` (non annulée, faussant l'assertion).
+    a = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, division_ids=[1, 2], candidate_classrooms=[room_a, room_b], classroom=room_a)
+    b = PlanningFixedRoomBooking(classroom_id=room_b.id, day_of_week=1, minutes_from_midnight=600, duration_minutes=60, week_type="W", period_mask=0, division_ids=[1])
+
+    def _matches(assignments, bookings):
+        solution = PlanningRoomTimetable(classrooms=[room_a, room_b], fixed_bookings=bookings, assignments=assignments, optimization_settings=[settings])
+        return _room_assignment_matches(solution).get("Division room continuity with fixed booking", (0, 0))[1]
+
+    def _rust_breakdown(assignments, bookings):
+        _, _, breakdown = score_classroom_assignment(
+            assignments, classrooms=[_rust_classroom(0), _rust_classroom(1)], fixed_bookings=bookings,
+            optimization_settings=[_rust_room_settings(1, "DIVISION")],
+        )
+        return breakdown.get("Division room continuity with fixed booking", (0, 0, 0))[:2]
+
+    rust_a = _rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], division_ids=[1, 2])
+    rust_b = _rust_booking(1, 1, 1, 600, 60, division_ids=[1])
+
+    python_soft_none = _matches([a], [b])
+    assert python_soft_none == -10
+    assert _rust_breakdown([rust_a], [rust_b]) == (0, python_soft_none)
+
+    other_a = PlanningRoomAssignment(id=3, course_id=3, day_of_week=1, minutes_from_midnight=560, duration_minutes=20, division_ids=[2], candidate_classrooms=[room_a], classroom=room_a)
+    other_b = PlanningFixedRoomBooking(classroom_id=room_a.id, day_of_week=1, minutes_from_midnight=560, duration_minutes=20, week_type="W", period_mask=0, division_ids=[1])
+    rust_other_a = _rust_assignment(3, 1, 560, duration_minutes=20, classroom_idx=0, candidate_classroom_idxs=[0], division_ids=[2])
+    rust_other_b = _rust_booking(2, 0, 1, 560, 20, division_ids=[1])
+
+    python_soft_both_blockers = _matches([a, other_a], [b, other_b])
+    assert python_soft_both_blockers == 0
+    assert _rust_breakdown([rust_a, rust_other_a], [rust_b, rust_other_b]) == (0, 0)
 
 
 # =====================================================================================
