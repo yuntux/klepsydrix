@@ -1012,6 +1012,20 @@ repéré en comparant au résultat exact de la fixture Python existante
 (`test_teacher_max_hours_per_day_penalizes_excess`, `-10000` attendu, pas `-10`). Suite verte
 (1003 tests, 14 différentiels).
 
+**`teacher_max_hours_per_am`/`teacher_max_hours_per_pm` portées** : même squelette que
+`teacher_max_hours_per_day` (résoudre `Timeslot` puis `ResourceConstraint` avant `group_by`,
+limite dans la clé de regroupement) + un `.filter()` supplémentaire AVANT le `group_by`, sur
+`_is_morning(ts)`/`!_is_morning(ts)` (inline `ts.minutes_from_midnight < ts.noon_boundary_minutes`,
+comme l'original Python — `_is_morning` lit `noon_boundary_minutes`, PAS une constante 720 en
+dur : la frontière matin/après-midi est paramétrable par établissement, repli à 720 côté Python
+`Timeslot.get_noon_boundary_minutes` seulement en l'absence de `grid_day_settings`). Nouveaux
+champs : `Timeslot.noon_boundary_minutes`, `ResourceConstraint.max_hours_per_am/max_hours_per_pm`
+(déjà présents côté modèle Django/SQLAlchemy réel, `backend/app/models/constraint.py`, donc aucune
+migration nécessaire). Confirmé qu'un `.filter()` intercalé entre deux `.join()` d'une même chaîne
+accepte bien la signature flattened multi-entités (`|teacher, course, ts| ...`, comme le reste du
+fichier) sans casser le typage `Pair<Pair<...>,...>` attendu par le `filtering_on` du join
+suivant. Suite verte (1005 tests, 16 différentiels).
+
 Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
 famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
 (groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un

@@ -780,6 +780,92 @@ pub fn teacher_max_hours_per_day() -> impl IncrementalConstraint<Schedule, HardS
         .named("Teacher max hours per day")
 }
 
+/// Miroir de `constraints.py::teacher_max_hours_per_am` — même squelette que
+/// `teacher_max_hours_per_day`, avec un `.filter()` supplémentaire sur `_is_morning(ts)` (inline
+/// `ts.minutes_from_midnight < ts.noon_boundary_minutes`, comme le fait l'original Python — voir
+/// le commentaire sur `_is_morning` dans `constraints.py` : piège JPype documenté qui force cette
+/// comparaison inline plutôt qu'un appel de fonction depuis une comprehension) AVANT le group_by,
+/// et `rc.max_hours_per_am` (pas `max_hours_per_day`) dans la clé de groupe/le filtre.
+pub fn teacher_max_hours_per_am() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_teacher: &Teacher, _course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight < ts.noon_boundary_minutes
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, ts.day_of_week, rc.max_hours_per_am)
+            },
+            count(),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), count: &usize| match key.2 {
+            Some(max) if (*count as i64) > max => HardSoftScore::of_hard((*count as i64 - max) * 10 * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Teacher max hours per morning")
+}
+
+/// Miroir de `constraints.py::teacher_max_hours_per_pm` — identique à `teacher_max_hours_per_am`
+/// sauf la condition de `.filter()` inversée (`!_is_morning(ts)`) et `rc.max_hours_per_pm`.
+pub fn teacher_max_hours_per_pm() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_teacher: &Teacher, _course: &Course, ts: &Timeslot| {
+            ts.minutes_from_midnight >= ts.noon_boundary_minutes
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, ts.day_of_week, rc.max_hours_per_pm)
+            },
+            count(),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), count: &usize| match key.2 {
+            Some(max) if (*count as i64) > max => HardSoftScore::of_hard((*count as i64 - max) * 10 * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Teacher max hours per afternoon")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -800,5 +886,7 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         resource_preference_soft_reward(),
         group_link_conflict(),
         teacher_max_hours_per_day(),
+        teacher_max_hours_per_am(),
+        teacher_max_hours_per_pm(),
     )
 }

@@ -61,38 +61,44 @@ libère tout sans risque, tout se recompile normalement derrière.
   course_break_overlap, stability_penalty, student_group_subject_variety,
   teacher_time_efficiency, division_time_efficiency, resource_preference_hard,
   resource_preference_soft_penalty, resource_preference_soft_reward, group_link_conflict,
-  teacher_max_hours_per_day}` — 17 contraintes RÉELLES portées, écrites avec le DSL
-  `ConstraintFactory` du vrai crate `solverforge`. `Timeslot`/`Preference`/`ClassPartLink`/
-  `Teacher`/`ResourceConstraint` sont des `#[problem_fact]` séparés (comme les vraies
-  `PlanningTimeslot`/`PlanningPreference`/`PlanningClassPartLink`/`PlanningTeacher`/
-  `PlanningResourceConstraint` côté Python), résolus depuis `Course` via jointure (`equal_bi`
-  pour le premier `.join()` d'une chaîne, `equal_on`/`Pair` au-delà, voir le docstring de
-  `domain.rs`/`constraints.rs`) — `group_link_conflict` introduit en plus une jointure par
-  PRÉDICAT (`filtering`/`filtering_on`, `.and()` avec `equal_on`), motif non exercé par le moindre
-  test du crate téléchargé mais qui a fonctionné du premier coup.
+  teacher_max_hours_per_day, teacher_max_hours_per_am, teacher_max_hours_per_pm}` — 19 contraintes
+  RÉELLES portées, écrites avec le DSL `ConstraintFactory` du vrai crate `solverforge`.
+  `Timeslot`/`Preference`/`ClassPartLink`/`Teacher`/`ResourceConstraint` sont des `#[problem_fact]`
+  séparés (comme les vraies `PlanningTimeslot`/`PlanningPreference`/`PlanningClassPartLink`/
+  `PlanningTeacher`/`PlanningResourceConstraint` côté Python), résolus depuis `Course` via
+  jointure (`equal_bi` pour le premier `.join()` d'une chaîne, `equal_on`/`Pair` au-delà, voir le
+  docstring de `domain.rs`/`constraints.rs`) — `group_link_conflict` introduit en plus une
+  jointure par PRÉDICAT (`filtering`/`filtering_on`, `.and()` avec `equal_on`), motif non exercé
+  par le moindre test du crate téléchargé mais qui a fonctionné du premier coup.
   **`teacher_max_hours_per_day` introduit `group_by`** (première contrainte de ce portage à
   regrouper) — découverte d'API importante : `JoinedGroupedStream` n'expose QUE `.penalize()`/
   `.reward()`/`.named()`, pas `.filter()` ni `.join()` après un `group_by` ; il a fallu résoudre
   `ResourceConstraint` AVANT le regroupement et embarquer sa limite dans la clé de groupe, le
   `.filter()` Python devenant un `match` dans la fonction de poids de `.penalize()` elle-même (qui
   renvoie directement le `Score`, pas un couple poids-de-base/multiplicateur). S'applique à toute
-  la famille `teacher_max_*`/`division_max_*` restante. Vérifiées par
-  `klepsydrix_solver_py.score_course_placement` (toutes les contraintes actives, score PAR
-  CONTRAINTE) comparé à `calculate_course_heatmap`/`explain_timetable_score` côté Python
-  (`test_*_matches_rust_port` de `test_solver.py`, en réutilisant les fixtures Python déjà
-  existantes quand il y en a une).
+  la famille `teacher_max_*`/`division_max_*` restante.
+  **`teacher_max_hours_per_am`/`teacher_max_hours_per_pm` ajoutent `Timeslot.noon_boundary_minutes`
+  et `ResourceConstraint.max_hours_per_am/pm`**, avec un `.filter()` sur `_is_morning(ts)` inséré
+  entre le join vers `Timeslot` et le join vers `ResourceConstraint` — confirmé qu'un `.filter()`
+  intercalé entre deux `.join()` accepte la même signature flattened multi-entités que partout
+  ailleurs dans ce fichier, sans casser le typage `Pair<...>` attendu par le `filtering_on` du join
+  suivant. Vérifiées par `klepsydrix_solver_py.score_course_placement` (toutes les contraintes
+  actives, score PAR CONTRAINTE) comparé à `calculate_course_heatmap`/`explain_timetable_score`
+  côté Python (`test_*_matches_rust_port` de `test_solver.py`, en réutilisant les fixtures Python
+  déjà existantes quand il y en a une).
   **`score_course_placement` prend désormais des objets à attributs nommés** (`types.
   SimpleNamespace` côté test, `#[derive(FromPyObject)]` par attribut côté Rust), pas des tuples
   positionnels — `Course` a dépassé la limite de 12 éléments d'un tuple PyO3 0.22 (`ConstraintSet`
   côté `solverforge`, lui, accepte jusqu'à 32 éléments — pas de souci d'arité de ce côté).
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
   total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
-  d'une version antérieure de ce fichier était fausse), ~45 restantes. Le reste de la famille
-  `teacher_max_*`/`division_max_*` (groupement par demi-journée, certaines via
-  `ConstraintCollectors.to_set()` plutôt que `count_bi()` — équivalent `collect_vec`/`to_set` côté
-  `solverforge` pas encore utilisé, voir `src/stream/collector/collect_vec.rs` du crate) ; les
-  contraintes `course_to_course_*`/`subject_*` dépendent de
-  `PlanningCourseToCourseConstraint`/logique chronologique, pas encore abordées.
+  d'une version antérieure de ce fichier était fausse), ~43 restantes. Le reste de la famille
+  `teacher_max_*`/`division_max_*` (groupement par demi-journée ou par ensemble de créneaux de la
+  semaine, certaines via `ConstraintCollectors.to_set()` plutôt que `count_bi()` — équivalent
+  `collect_vec`/`to_set` côté `solverforge` pas encore utilisé, voir
+  `src/stream/collector/collect_vec.rs` du crate) ; les contraintes `course_to_course_*`/
+  `subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore
+  abordées.
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code

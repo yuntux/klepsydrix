@@ -17,8 +17,8 @@
 //! join of an entity source with a fact source").
 //!
 //! `absolute_end_of_day`/`morning_break_minutes`/`afternoon_break_minutes` ajoutés à `Timeslot`
-//! pour `course_day_overflow`/`course_break_overlap` — `noon_boundary_minutes` de la vraie
-//! `PlanningTimeslot` reste absent (pas encore de contrainte consommatrice portée).
+//! pour `course_day_overflow`/`course_break_overlap` ; `noon_boundary_minutes` ajouté pour
+//! `teacher_max_hours_per_am/pm`.
 //!
 //! `Preference` est un second `#[problem_fact]` séparé, miroir de la vraie `PlanningPreference`
 //! côté Python — `period_ids`/`id` de l'original restent absents (seul `period_mask` est
@@ -40,6 +40,10 @@ pub struct Timeslot {
     pub day_of_week: i64,
     pub minutes_from_midnight: i64,
     pub absolute_end_of_day: i64,
+    // Ajouté pour `teacher_max_hours_per_am/pm` (et toute la famille `_is_morning`-dépendante à
+    // venir) — miroir de `PlanningTimeslot.noon_boundary_minutes` côté Python, PAS une constante
+    // 720 en dur : la frontière matin/après-midi est paramétrable par établissement.
+    pub noon_boundary_minutes: i64,
     pub morning_break_minutes: Option<i64>,
     pub afternoon_break_minutes: Option<i64>,
 }
@@ -69,12 +73,11 @@ pub struct Teacher {
     pub id: usize,
 }
 
-/// Miroir PARTIEL de la vraie `PlanningResourceConstraint` côté Python — seul `max_hours_per_day`
-/// existe pour l'instant (`teacher_max_hours_per_day`, première contrainte de la famille
-/// `teacher_max_*`/`division_max_*` à être portée) ; `max_hours_per_am`/`max_hours_per_pm`/
-/// `only_one_half_day_per_day`/`late_start_time`/`late_start_days_per_week`/`early_end_time`/
-/// `early_end_days_per_week`/... restent absents, à ajouter au fil des prochaines contraintes de
-/// cette famille qui en ont besoin (même discipline que partout ailleurs dans ce portage).
+/// Miroir PARTIEL de la vraie `PlanningResourceConstraint` côté Python — `max_hours_per_day/am/pm`
+/// existent (famille `teacher_max_hours_per_day/am/pm`) ; `only_one_half_day_per_day`/
+/// `late_start_time`/`late_start_days_per_week`/`early_end_time`/`early_end_days_per_week`/...
+/// restent absents, à ajouter au fil des prochaines contraintes de cette famille qui en ont
+/// besoin (même discipline que partout ailleurs dans ce portage).
 #[problem_fact]
 pub struct ResourceConstraint {
     #[planning_id]
@@ -82,6 +85,8 @@ pub struct ResourceConstraint {
     pub resource_type: String,
     pub resource_id: usize,
     pub max_hours_per_day: Option<i64>,
+    pub max_hours_per_am: Option<i64>,
+    pub max_hours_per_pm: Option<i64>,
 }
 
 #[problem_fact]

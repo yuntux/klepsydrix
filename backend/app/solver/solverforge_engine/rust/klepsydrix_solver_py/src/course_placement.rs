@@ -23,6 +23,7 @@ struct PyTimeslot {
     day_of_week: i64,
     minutes_from_midnight: i64,
     absolute_end_of_day: i64,
+    noon_boundary_minutes: i64,
     morning_break_minutes: Option<i64>,
     afternoon_break_minutes: Option<i64>,
 }
@@ -34,6 +35,7 @@ impl From<PyTimeslot> for Timeslot {
             day_of_week: ts.day_of_week,
             minutes_from_midnight: ts.minutes_from_midnight,
             absolute_end_of_day: ts.absolute_end_of_day,
+            noon_boundary_minutes: ts.noon_boundary_minutes,
             morning_break_minutes: ts.morning_break_minutes,
             afternoon_break_minutes: ts.afternoon_break_minutes,
         }
@@ -131,6 +133,8 @@ struct PyResourceConstraint {
     resource_type: String,
     resource_id: usize,
     max_hours_per_day: Option<i64>,
+    max_hours_per_am: Option<i64>,
+    max_hours_per_pm: Option<i64>,
 }
 
 impl From<PyResourceConstraint> for ResourceConstraint {
@@ -140,6 +144,8 @@ impl From<PyResourceConstraint> for ResourceConstraint {
             resource_type: rc.resource_type,
             resource_id: rc.resource_id,
             max_hours_per_day: rc.max_hours_per_day,
+            max_hours_per_am: rc.max_hours_per_am,
+            max_hours_per_pm: rc.max_hours_per_pm,
         }
     }
 }
