@@ -245,6 +245,17 @@ libère tout sans risque, tout se recompile normalement derrière.
   matchait jamais, repéré par les 4 tests différentiels retournant `(0, 0)`. Corrigé en recomptant
   la profondeur niveau par niveau plutôt qu'en extrapolant depuis le motif des jointures
   précédentes.
+  **Vérification demandée après coup des deux AUTRES plafonds rencontrés dans ce portage** (les
+  deux n'étaient PAS des limites manquées comme `Penta`/`Chain` ci-dessus) : (1) le plafond PyO3 à
+  12 éléments de tuple (`score_course_placement`) est une vraie limite confirmée — la macro
+  `tuple_conversion!` de `pyo3` 0.22.6 (`src/types/tuple.rs`) s'arrête littéralement à 12, aucun
+  mécanisme caché ; la struct nommée adoptée était de toute façon la bonne pratique. (2) Le
+  plafond `ConstraintSet` à 32 éléments de tuple (`define_constraints`) est réel pour un tuple À
+  PLAT, mais la solution déjà adoptée (tuple DE tuples) EST l'équivalent sans plafond de `Chain`
+  pour ce cas — le crate expose un type `ConstraintSetChain` séparé, mais pour fusionner des
+  contraintes terminales partageant un flux groupé, pas pour dépasser 32. L'anti-join sur
+  `if_not_exists` a aussi été reconfirmé par un `grep` exhaustif sur TOUT le crate (pas quelques
+  dossiers) : nulle part ailleurs que `uni_stream/base.rs`.
 - ✅ **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle
   Timefold.**
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement

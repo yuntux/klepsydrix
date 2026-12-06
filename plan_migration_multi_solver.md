@@ -1298,6 +1298,32 @@ repéré par les 4 tests différentiels retournant `(0, 0)` au lieu du score att
 recomptant la profondeur `Pair` niveau par niveau plutôt qu'en extrapolant depuis le motif des
 jointures précédentes.
 
+**Vérification demandée après coup (sur "il y a plusieurs autres cas où on a été limité à X —
+est-ce que c'était des vraies limites ?") : les DEUX autres plafonds rencontrés dans ce portage
+ont été revérifiés, et contrairement au cas `Penta`/`Chain` ci-dessus, aucun des deux ne cachait
+une extension manquée.**
+- **Plafond PyO3 à 12 éléments de tuple** (`score_course_placement`, contourné dès le début du
+  portage par une struct nommée plutôt qu'un tuple positionnel) — **vraie limite, confirmée** :
+  la macro `tuple_conversion!` de `pyo3` 0.22.6 (`src/types/tuple.rs`) n'est instanciée QUE jusqu'à
+  12 (`T0`..`T11`), rien au-delà. Aucun mécanisme "sans plafond" caché pour les tuples Python dans
+  ce crate (contrairement aux jointures `solverforge`) — mais la solution adoptée (struct nommée)
+  était de toute façon la bonne pratique ici, pas un contournement de fortune.
+- **Plafond `ConstraintSet` à 32 éléments de tuple** (`define_constraints`, contourné par un
+  tuple DE tuples) — **vraie limite pour un tuple À PLAT, mais la solution adoptée était déjà la
+  version "sans plafond"** : `impl_constraint_set_for_tuple!` (`api/constraint_set/tuple.rs`)
+  s'arrête aussi à 32, MAIS un tuple peut en contenir un autre sans aucune limite de profondeur —
+  exactement ce qui a été fait. Le crate expose bien un type `ConstraintSetChain` (`api/
+  constraint_set/chain.rs`), mais pour un besoin différent (fusionner plusieurs contraintes
+  terminales qui partagent un même nœud de flux groupé, voir "Shared grouped terminals" dans le
+  guide `constraints.md` du dépôt), pas pour dépasser 32 — l'imbrication de tuples EST déjà
+  l'équivalent de `Chain` pour les `ConstraintSet`, juste exprimée avec la syntaxe de base.
+- **L'anti-join sur `if_not_exists`** (`subject_default_incompatible_same_day`) a aussi été
+  revérifié : `grep -rl "fn if_exists\|fn if_not_exists" src/` sur TOUT le crate (pas seulement
+  quelques dossiers comme lors de la première recherche) confirme qu'il n'existe nulle part
+  ailleurs que `uni_stream/base.rs` ; l'historique des commits du dépôt GitHub (recherche "if_not_
+  exists") ne montre non plus aucune extension multi-entités. Celui-là reste un vrai contournement
+  nécessaire (la paire `_base`/`_override_cancel`), pas une limite manquée.
+
 **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle Timefold.**
 Reste, toujours pas démarré : `classroom_assignment/` (dépend de COURSE_PLACEMENT terminé — PLUS
 AUCUNE dépendance manquante désormais), §2.1.b (les adaptateurs
