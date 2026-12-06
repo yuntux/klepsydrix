@@ -2371,13 +2371,15 @@ def _rust_link(id, class_part_a_id, class_part_b_id):
     return types.SimpleNamespace(id=id, class_part_a_id=class_part_a_id, class_part_b_id=class_part_b_id)
 
 
-def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_per_am=None, max_hours_per_pm=None, only_one_half_day_per_day=False):
+def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_per_am=None, max_hours_per_pm=None, only_one_half_day_per_day=False, late_start_time=None, late_start_days_per_week=None, early_end_time=None, early_end_days_per_week=None):
     """Construit un objet ResourceConstraint pour `klepsydrix_solver_py.score_course_placement`
     (voir `_rust_ts` ci-dessus)."""
     return types.SimpleNamespace(
         id=id, resource_type=resource_type, resource_id=resource_id,
         max_hours_per_day=max_hours_per_day, max_hours_per_am=max_hours_per_am, max_hours_per_pm=max_hours_per_pm,
         only_one_half_day_per_day=only_one_half_day_per_day,
+        late_start_time=late_start_time, late_start_days_per_week=late_start_days_per_week,
+        early_end_time=early_end_time, early_end_days_per_week=early_end_days_per_week,
     )
 
 
@@ -3184,6 +3186,99 @@ def test_teacher_only_one_half_day_per_day_matches_rust_port(db_session: Session
         [_rust_rc(0, "Teacher", teacher.id, only_one_half_day_per_day=False)],
     )
     assert breakdown_flag_off.get("Teacher only one half day per day", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_teacher_late_start_limit_matches_rust_port(db_session: Session):
+    """`teacher_late_start_limit` : DEUXIÈME contrainte `to_set`, groupée par `teacher_id` SEUL
+    (toute la semaine, pas par jour) — `late_start_time="09:00"`, `late_start_days_per_week=4`
+    (autorise 1 jour tardif max sur 5) ; 2 cours à 8h00 (480 min < 540) sur 2 jours distincts =
+    2 jours tardifs > 1 autorisé."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_LSL", "first_name": "Prof", "last_name": "Lsl", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "late_start_time": "09:00", "late_start_days_per_week": 4})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 480})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Teacher late start limit"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, late_start_time="09:00", late_start_days_per_week=4)],
+    )
+    assert breakdown.get("Teacher late start limit", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : un seul jour tardif — sous la limite (1 autorisé).
+    _, _, breakdown_under_limit = score_course_placement(
+        [_rust_ts(0, timeslots[0].day_of_week, timeslots[0].minutes_from_midnight)],
+        [_rust_course(courses[0].id, 0, duration_minutes=30, teacher_ids=[teacher.id])],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, late_start_time="09:00", late_start_days_per_week=4)],
+    )
+    assert breakdown_under_limit.get("Teacher late start limit", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_teacher_early_end_limit_matches_rust_port(db_session: Session):
+    """`teacher_early_end_limit` : symétrique de `test_teacher_late_start_limit_matches_rust_port`
+    — `early_end_time="16:30"` (990 min), `early_end_days_per_week=4`, 2 cours à 17h00 (1020 min
+    >= 990) sur 2 jours distincts."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_EEL", "first_name": "Prof", "last_name": "Eel", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "early_end_time": "16:30", "early_end_days_per_week": 4})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 1020})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Teacher early end limit"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, early_end_time="16:30", early_end_days_per_week=4)],
+    )
+    assert breakdown.get("Teacher early end limit", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : un seul jour tôt — sous la limite (1 autorisé).
+    _, _, breakdown_under_limit = score_course_placement(
+        [_rust_ts(0, timeslots[0].day_of_week, timeslots[0].minutes_from_midnight)],
+        [_rust_course(courses[0].id, 0, duration_minutes=30, teacher_ids=[teacher.id])],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, early_end_time="16:30", early_end_days_per_week=4)],
+    )
+    assert breakdown_under_limit.get("Teacher early end limit", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

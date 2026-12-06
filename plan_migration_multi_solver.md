@@ -1040,6 +1040,20 @@ APLATIS un par entité — les deux styles coexistent dans le même appel à `gr
 `ResourceConstraint.only_one_half_day_per_day` (déjà présent côté modèle réel). Suite verte
 (1006 tests, 17 différentiels).
 
+**`teacher_late_start_limit`/`teacher_early_end_limit` portées** : même mécanisme `to_set`, mais
+groupées par `teacher.id` SEUL (pas `(teacher.id, day)`) — `to_set` collecte les créneaux de
+TOUTE la semaine pour ce professeur, pas un jour donné. Nouveaux champs `ResourceConstraint.
+late_start_time/late_start_days_per_week/early_end_time/early_end_days_per_week` (`late_start_
+time`/`early_end_time` restent des `String` "HH:MM", miroir exact du champ réel — convertis en
+minutes par un nouveau helper Rust privé `time_to_minutes` (jamais exposé via PyO3, aucun test
+Python ne l'appelle directement), au lieu de stocker une valeur pré-convertie qui s'écarterait du
+domaine réel). `ResourceConstraint` étant résolu AVANT le `group_by` (même contournement que
+`teacher_max_hours_per_day`), ses champs `late_start_time`/`late_start_days_per_week` sont
+embarqués DANS la clé de regroupement plutôt que découverts après coup via un second `.join()` —
+même divergence déjà acceptée (correcte tant qu'un professeur n'a qu'une seule
+`ResourceConstraint` "Teacher" active). Compilé du premier coup, 19/19 différentiels verts dès le
+premier essai. Suite verte (1008 tests, 19 différentiels).
+
 Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
 famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
 (groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un

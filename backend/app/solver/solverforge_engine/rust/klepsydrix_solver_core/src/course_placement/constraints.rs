@@ -59,6 +59,16 @@ pub fn courses_overlap_in_time(c1_start: Option<i64>, c1_duration: i64, c2_start
     start1 < end2 && start2 < end1
 }
 
+/// Miroir exact de `constraints.py::time_to_minutes` — pas exposé via PyO3 (contrairement aux 4
+/// fonctions pures ci-dessus) : jamais appelé directement par un test Python existant, seulement
+/// en interne par `teacher_late_start_limit`/`teacher_early_end_limit` plus bas.
+fn time_to_minutes(time_str: &str) -> i64 {
+    let mut parts = time_str.split(':');
+    let hours: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let minutes: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    hours * 60 + minutes
+}
+
 /// Miroir exact de `constraints.py::_check_teacher_overlap`.
 fn check_teacher_overlap(c1_teacher_ids: &[usize], c2_teacher_ids: &[usize]) -> bool {
     c1_teacher_ids.iter().any(|t1| c2_teacher_ids.contains(t1))
@@ -932,6 +942,125 @@ pub fn teacher_only_one_half_day_per_day() -> impl IncrementalConstraint<Schedul
         .named("Teacher only one half day per day")
 }
 
+/// Miroir de `constraints.py::teacher_late_start_limit` — DEUXIÈME contrainte `to_set`, mais cette
+/// fois groupée par `teacher.id` SEUL (pas par jour : `to_set` collecte les créneaux de la semaine
+/// ENTIÈRE pour ce professeur). Python : `group_by(teacher.id, to_set(timeslot)).join(
+/// PlanningResourceConstraint, equal(teacher_id)).filter(late_start_time/days_per_week not None).
+/// filter(len({day for ts if ts.minutes < time_to_minutes(late_start_time)}) > 5 -
+/// late_start_days_per_week).penalize(...)`.
+///
+/// Divergence déjà acceptée pour `teacher_max_hours_per_day` (voir plus haut) et reproduite ici à
+/// l'identique : `ResourceConstraint` étant résolu AVANT le `group_by` (contrainte d'API de
+/// `JoinedGroupedStream`, toujours la même), les champs `late_start_time`/`late_start_days_per_
+/// week` sont embarqués DANS la clé de regroupement plutôt que découverts après coup via un vrai
+/// second `.join()` — correct tant qu'un professeur n'a qu'une seule `ResourceConstraint` "Teacher"
+/// active (le modèle de données réel), sans incidence sur aucun test actuel.
+pub fn teacher_late_start_limit() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, _ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, rc.late_start_time.clone(), rc.late_start_days_per_week)
+            },
+            collect_vec(|(_teacher, _course, ts, _rc): (&Teacher, &Course, &Timeslot, &ResourceConstraint)| {
+                (ts.day_of_week, ts.minutes_from_midnight)
+            }),
+        )
+        .penalize(|key: &(usize, Option<String>, Option<i64>), rows: &CollectedVec<(i64, i64)>| {
+            let (late_start_time, late_start_days_per_week) = match (&key.1, key.2) {
+                (Some(t), Some(d)) => (t, d),
+                _ => return HardSoftScore::of_hard(0),
+            };
+            let threshold = time_to_minutes(late_start_time);
+            let late_days: std::collections::HashSet<i64> = rows
+                .iter()
+                .filter(|(_, minutes)| *minutes < threshold)
+                .map(|(day, _)| *day)
+                .collect();
+            let excess = late_days.len() as i64 - (5 - late_start_days_per_week);
+            if excess > 0 {
+                HardSoftScore::of_hard(excess * 10 * 1000)
+            } else {
+                HardSoftScore::of_hard(0)
+            }
+        })
+        .named("Teacher late start limit")
+}
+
+/// Miroir de `constraints.py::teacher_early_end_limit` — symétrique de `teacher_late_start_limit`
+/// (seuil INVERSÉ : `minutes_from_midnight >= time_to_minutes(early_end_time)`).
+pub fn teacher_early_end_limit() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, _ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, rc.early_end_time.clone(), rc.early_end_days_per_week)
+            },
+            collect_vec(|(_teacher, _course, ts, _rc): (&Teacher, &Course, &Timeslot, &ResourceConstraint)| {
+                (ts.day_of_week, ts.minutes_from_midnight)
+            }),
+        )
+        .penalize(|key: &(usize, Option<String>, Option<i64>), rows: &CollectedVec<(i64, i64)>| {
+            let (early_end_time, early_end_days_per_week) = match (&key.1, key.2) {
+                (Some(t), Some(d)) => (t, d),
+                _ => return HardSoftScore::of_hard(0),
+            };
+            let threshold = time_to_minutes(early_end_time);
+            let early_days: std::collections::HashSet<i64> = rows
+                .iter()
+                .filter(|(_, minutes)| *minutes >= threshold)
+                .map(|(day, _)| *day)
+                .collect();
+            let excess = early_days.len() as i64 - (5 - early_end_days_per_week);
+            if excess > 0 {
+                HardSoftScore::of_hard(excess * 10 * 1000)
+            } else {
+                HardSoftScore::of_hard(0)
+            }
+        })
+        .named("Teacher early end limit")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -955,5 +1084,7 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         teacher_max_hours_per_am(),
         teacher_max_hours_per_pm(),
         teacher_only_one_half_day_per_day(),
+        teacher_late_start_limit(),
+        teacher_early_end_limit(),
     )
 }

@@ -88,6 +88,14 @@ pub struct ResourceConstraint {
     pub max_hours_per_am: Option<i64>,
     pub max_hours_per_pm: Option<i64>,
     pub only_one_half_day_per_day: bool,
+    // "HH:MM", miroir du champ string de la vraie `PlanningResourceConstraint` — converti en
+    // minutes via `time_to_minutes` (constraints.rs), jamais stocké pré-converti : la vraie BDD
+    // (`backend/app/models/constraint.py`) garde ce format string, autant mirroiter le domaine
+    // à l'identique plutôt que déplacer la conversion côté PyO3/Python.
+    pub late_start_time: Option<String>,
+    pub late_start_days_per_week: Option<i64>,
+    pub early_end_time: Option<String>,
+    pub early_end_days_per_week: Option<i64>,
 }
 
 #[problem_fact]
