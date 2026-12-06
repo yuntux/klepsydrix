@@ -18,8 +18,9 @@ solverforge::planning_model! {
         resource_preference_soft_penalty, resource_preference_soft_reward, stability_penalty,
         student_group_subject_variety, teacher_conflict, teacher_early_end_limit,
         teacher_late_start_limit, teacher_max_hours_per_am, teacher_max_hours_per_day,
-        teacher_max_hours_per_pm, teacher_max_presence_days, teacher_min_free_days,
-        teacher_only_one_half_day_per_day, teacher_time_efficiency, weeks_overlap,
+        teacher_max_hours_per_pm, teacher_max_presence_days, teacher_max_worked_am,
+        teacher_max_worked_pm, teacher_min_free_days, teacher_only_one_half_day_per_day,
+        teacher_time_efficiency, weeks_overlap,
     };
     pub use domain::{
         ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,

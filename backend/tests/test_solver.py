@@ -2371,7 +2371,7 @@ def _rust_link(id, class_part_a_id, class_part_b_id):
     return types.SimpleNamespace(id=id, class_part_a_id=class_part_a_id, class_part_b_id=class_part_b_id)
 
 
-def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_per_am=None, max_hours_per_pm=None, only_one_half_day_per_day=False, late_start_time=None, late_start_days_per_week=None, early_end_time=None, early_end_days_per_week=None, max_presence_days_per_week=None, min_free_days_per_week=None):
+def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_per_am=None, max_hours_per_pm=None, only_one_half_day_per_day=False, late_start_time=None, late_start_days_per_week=None, early_end_time=None, early_end_days_per_week=None, max_presence_days_per_week=None, min_free_days_per_week=None, max_worked_am_per_week=None, max_worked_pm_per_week=None):
     """Construit un objet ResourceConstraint pour `klepsydrix_solver_py.score_course_placement`
     (voir `_rust_ts` ci-dessus)."""
     return types.SimpleNamespace(
@@ -2381,6 +2381,7 @@ def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_p
         late_start_time=late_start_time, late_start_days_per_week=late_start_days_per_week,
         early_end_time=early_end_time, early_end_days_per_week=early_end_days_per_week,
         max_presence_days_per_week=max_presence_days_per_week, min_free_days_per_week=min_free_days_per_week,
+        max_worked_am_per_week=max_worked_am_per_week, max_worked_pm_per_week=max_worked_pm_per_week,
     )
 
 
@@ -3371,6 +3372,99 @@ def test_teacher_min_free_days_matches_rust_port(db_session: Session):
         [_rust_rc(0, "Teacher", teacher.id, min_free_days_per_week=4)],
     )
     assert breakdown_under_limit.get("Teacher min free days per week", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_teacher_max_worked_am_matches_rust_port(db_session: Session):
+    """`teacher_max_worked_am` : même squelette `to_set`/`teacher.id` seul, mais ne compte que les
+    jours avec un cours LE MATIN (`minutes_from_midnight < noon_boundary_minutes=720`) —
+    `max_worked_am_per_week=1`, 2 matins travaillés sur 2 jours distincts = 2 > 1."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MWAM", "first_name": "Prof", "last_name": "Mwam", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_worked_am_per_week": 1})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 480})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Teacher max worked mornings per week"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, max_worked_am_per_week=1)],
+    )
+    assert breakdown.get("Teacher max worked mornings per week", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : mêmes créneaux mais après-midi — ne doit pas compter.
+    pm_timeslots = [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight + 300) for i, ts in enumerate(timeslots)]
+    _, _, breakdown_pm = score_course_placement(
+        pm_timeslots,
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, max_worked_am_per_week=1)],
+    )
+    assert breakdown_pm.get("Teacher max worked mornings per week", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_teacher_max_worked_pm_matches_rust_port(db_session: Session):
+    """`teacher_max_worked_pm` : symétrique de `test_teacher_max_worked_am_matches_rust_port` —
+    créneaux à 780 min (>= 720)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MWPM", "first_name": "Prof", "last_name": "Mwpm", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_worked_pm_per_week": 1})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for day in (1, 2):
+        ts = Timeslot.create(db_session, {"day_of_week": day, "minutes_from_midnight": 780})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Teacher max worked afternoons per week"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, max_worked_pm_per_week=1)],
+    )
+    assert breakdown.get("Teacher max worked afternoons per week", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : mêmes créneaux mais matin — ne doit pas compter.
+    am_timeslots = [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight - 300) for i, ts in enumerate(timeslots)]
+    _, _, breakdown_am = score_course_placement(
+        am_timeslots,
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, max_worked_pm_per_week=1)],
+    )
+    assert breakdown_am.get("Teacher max worked afternoons per week", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

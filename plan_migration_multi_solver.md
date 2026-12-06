@@ -1062,6 +1062,19 @@ côté `teacher_min_free_days`/`teacher_late_start_limit`. Nouveaux champs `Reso
 max_presence_days_per_week`/`min_free_days_per_week`. Compilé et vert du premier coup (21/21
 différentiels). Suite verte (1010 tests, 21 différentiels).
 
+**`teacher_max_worked_am`/`teacher_max_worked_pm` portées** : même squelette que
+`teacher_max_presence_days`, mais ne comptent que les jours avec un cours LE MATIN/APRÈS-MIDI
+(`ts.minutes_from_midnight < / >= ts.noon_boundary_minutes`, embarqué dans le `collect_vec` avec
+le reste du créneau — pas une constante). Nouveaux champs `ResourceConstraint.max_worked_am_per_
+week`/`max_worked_pm_per_week`. **Ceci clôt la famille `teacher_max_*`/`to_set` entière**
+(`teacher_only_one_half_day_per_day`, `teacher_late_start_limit`, `teacher_early_end_limit`,
+`teacher_max_presence_days`, `teacher_min_free_days`, `teacher_max_worked_am/pm` — 6 contraintes,
+toutes portées sans réviser le mécanisme `collect_vec` choisi pour la première). Compilé et vert
+du premier coup (23/23 différentiels). Suite verte (1012 tests, 23 différentiels). **26/62
+contraintes réelles portées**, ~36 restantes : l'équivalent `division_max_*` (même mécanisme,
+remplace `teacher`/`PlanningTeacher` par `division`/`PlanningDivision`) puis `course_to_course_*`/
+`subject_*` (logique chronologique, pas encore abordée).
+
 Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
 famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
 (groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un

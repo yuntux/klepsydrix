@@ -98,6 +98,8 @@ pub struct ResourceConstraint {
     pub early_end_days_per_week: Option<i64>,
     pub max_presence_days_per_week: Option<i64>,
     pub min_free_days_per_week: Option<i64>,
+    pub max_worked_am_per_week: Option<i64>,
+    pub max_worked_pm_per_week: Option<i64>,
 }
 
 #[problem_fact]

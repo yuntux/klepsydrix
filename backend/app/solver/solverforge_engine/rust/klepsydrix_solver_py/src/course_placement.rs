@@ -142,6 +142,8 @@ struct PyResourceConstraint {
     early_end_days_per_week: Option<i64>,
     max_presence_days_per_week: Option<i64>,
     min_free_days_per_week: Option<i64>,
+    max_worked_am_per_week: Option<i64>,
+    max_worked_pm_per_week: Option<i64>,
 }
 
 impl From<PyResourceConstraint> for ResourceConstraint {
@@ -160,6 +162,8 @@ impl From<PyResourceConstraint> for ResourceConstraint {
             early_end_days_per_week: rc.early_end_days_per_week,
             max_presence_days_per_week: rc.max_presence_days_per_week,
             min_free_days_per_week: rc.min_free_days_per_week,
+            max_worked_am_per_week: rc.max_worked_am_per_week,
+            max_worked_pm_per_week: rc.max_worked_pm_per_week,
         }
     }
 }
