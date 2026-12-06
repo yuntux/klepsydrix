@@ -83,6 +83,19 @@ fn check_leaf_classroom_overlap(c1_leaf_classroom_ids: &[usize], c2_leaf_classro
     c1_leaf_classroom_ids.iter().any(|i| c2_leaf_classroom_ids.contains(i))
 }
 
+/// Miroir exact de `constraints.py::_courses_share_teacher` — duplication délibérée de
+/// `check_teacher_overlap` ci-dessus (même logique, mais c'est aussi le cas de l'original Python :
+/// deux fonctions distinctes, pas une seule réutilisée).
+fn courses_share_teacher(c1_teacher_ids: &[usize], c2_teacher_ids: &[usize]) -> bool {
+    c1_teacher_ids.iter().any(|t1| c2_teacher_ids.contains(t1))
+}
+
+/// Miroir exact de `constraints.py::_courses_share_division` — porte sur `all_division_ids`, PAS
+/// `division_ids` (champ distinct, voir domain.rs).
+fn courses_share_division(c1_all_division_ids: &[usize], c2_all_division_ids: &[usize]) -> bool {
+    c1_all_division_ids.iter().any(|d1| c2_all_division_ids.contains(d1))
+}
+
 /// Miroir de `constraints.py::_course_overlaps_break_boundary` — signature scalaire (mêmes
 /// raisons que `hierarchy_overlap`/`courses_overlap_in_time` ci-dessus) ; le `course.timeslot is
 /// None` du Python est géré structurellement par la jointure contre `Schedule::timeslots()` (voir
@@ -343,6 +356,133 @@ pub fn leaf_classroom_unsuited() -> impl IncrementalConstraint<Schedule, HardSof
         .named("Leaf classroom unsuited")
 }
 
+/// Miroir de `constraints.py::stability_penalty` — unaire, `ONE_SOFT`. Le `course.timeslot is not
+/// None` du Python est géré structurellement : `filter` sur `Option` directement (pas de jointure
+/// nécessaire, aucun champ de `Timeslot` n'est consommé, seul l'INDEX est comparé).
+pub fn stability_penalty() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|course: &Course| {
+            course.original_timeslot_idx.is_some()
+                && course.timeslot_idx.is_some()
+                && course.original_timeslot_idx != course.timeslot_idx
+        })
+        .penalize(HardSoftScore::ONE_SOFT)
+        .named("Minimize timetable disruption")
+}
+
+/// Miroir de `constraints.py::student_group_subject_variety` — auto-jointure de paire unique sur
+/// `Course` (comme `teacher_conflict`), filtrée ensuite sur `subject_id` ET `day_of_week` (les
+/// DEUX clés du `for_each_unique_pair(..., Joiners.equal(subject_id), Joiners.equal(day_of_week))`
+/// Python, ici en filtres plutôt qu'en joiners indexés — même choix délibéré que `teacher_conflict`,
+/// voir son docstring), puis "consécutif" (`abs(start1 - start2) == duration1`) et partage de
+/// division (`courses_share_division`, PAS `check_division_overlap` — champ `all_division_ids`).
+pub fn student_group_subject_variety() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |left: &Course, right: &Course| left.id < right.id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
+            left.subject_id == right.subject_id
+                && left_ts.day_of_week == right_ts.day_of_week
+                && (left_ts.minutes_from_midnight - right_ts.minutes_from_midnight).abs() == left.duration_minutes
+                && courses_share_division(&left.all_division_ids, &right.all_division_ids)
+        })
+        .penalize(HardSoftScore::ONE_SOFT)
+        .named("Student group subject variety")
+}
+
+/// Miroir de `constraints.py::teacher_time_efficiency` — même squelette que `teacher_conflict`
+/// (auto-jointure + résolution des deux `Timeslot`), filtre "consécutif" plutôt que
+/// "chevauchement", `courses_share_teacher` plutôt que `check_teacher_overlap`, et `.reward()`
+/// plutôt que `.penalize()` (SolverForge : même méthode `ConstraintFactory`, voir
+/// `doc/quick_start/schedule.rs`/`tests/model_sources.rs` qui utilisent déjà `.reward()`
+/// ailleurs dans ce crate).
+pub fn teacher_time_efficiency() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |left: &Course, right: &Course| left.id < right.id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
+            left_ts.day_of_week == right_ts.day_of_week
+                && (left_ts.minutes_from_midnight - right_ts.minutes_from_midnight).abs() == left.duration_minutes
+                && courses_share_teacher(&left.teacher_ids, &right.teacher_ids)
+        })
+        .reward(HardSoftScore::ONE_SOFT)
+        .named("Teacher time efficiency")
+}
+
+/// Miroir de `constraints.py::division_time_efficiency` — copie structurelle exacte de
+/// `teacher_time_efficiency` ci-dessus, dernier filtre seul changé (`courses_share_division`,
+/// champ `all_division_ids`).
+pub fn division_time_efficiency() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |left: &Course, right: &Course| left.id < right.id,
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>| row.left.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>| {
+                    row.left.right.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
+            left_ts.day_of_week == right_ts.day_of_week
+                && (left_ts.minutes_from_midnight - right_ts.minutes_from_midnight).abs() == left.duration_minutes
+                && courses_share_division(&left.all_division_ids, &right.all_division_ids)
+        })
+        .reward(HardSoftScore::ONE_SOFT)
+        .named("Division time efficiency")
+}
+
 /// Miroir de `constraints.py::course_day_overflow` — jointure unique Course→Timeslot (premier
 /// `.join()` d'une chaîne, donc closure de prédicat brute possible via `equal_bi`, pas besoin de
 /// `equal_on`/`Pair` ici). Le `course.timeslot is not None` du Python est géré structurellement
@@ -409,5 +549,9 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         leaf_classroom_unsuited(),
         course_day_overflow(),
         course_break_overlap(),
+        stability_penalty(),
+        student_group_subject_variety(),
+        teacher_time_efficiency(),
+        division_time_efficiency(),
     )
 }

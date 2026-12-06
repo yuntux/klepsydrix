@@ -921,7 +921,50 @@ existantes dans `test_solver.py` (`test_leaf_classroom_conflict_detects_same_roo
 épinglés — pas de placement virtuel nécessaire ici, `validate_placement_conflicts` BR-001 ne
 couvre pas la salle). Suite verte (997 tests).
 
-Reste donc, pour COURSE_PLACEMENT : ~54 contraintes réelles (`group_link_conflict`
+**`stability_penalty`/`student_group_subject_variety`/`teacher_time_efficiency`/
+`division_time_efficiency` portées** : la première unaire (`ONE_SOFT`, nouveau champ
+`Course::original_timeslot_idx`, même convention d'index que `Preference::timeslot_idx`) ; les 3
+autres réutilisent le squelette de `teacher_conflict` (auto-jointure + résolution des deux
+`Timeslot`), filtrées sur "consécutif" (`abs(start1 - start2) == duration1`) plutôt que
+"chevauchement", `courses_share_teacher`/`courses_share_division` plutôt que `check_*_overlap` —
+`courses_share_division` porte sur un nouveau champ `Course::all_division_ids`, DISTINCT de
+`division_ids` (comme les deux champs Python correspondants, `all_division_ids`/`divisions`, le
+sont déjà). `teacher_time_efficiency`/`division_time_efficiency` utilisent `.reward()` plutôt que
+`.penalize()`.
+
+**Piège découvert en écrivant le test de `stability_penalty`** : `Course.original_timeslot_id`
+(colonne BDD) n'a AUCUN effet sur ce que voit le solveur — `course_placement_common.py::
+gather_course_placement_data` (ligne ~468) fixe systématiquement `original_timeslot_id =
+c.timeslot_id`, l'instantané du créneau EN BASE au moment de la construction du problème, jamais
+la colonne elle-même. `explain_timetable_score`/`calculate_course_heatmap` reconstruisent le
+problème à chaque appel, donc les deux repartent toujours égaux — cette contrainte n'est
+observable qu'en mutant `course.timeslot` EN MÉMOIRE après construction (simulant un déplacement
+par le solveur en cours de résolution), comme le fait déjà `test_solver_prevents_day_overflow` un
+peu plus haut dans `test_solver.py`. Le premier jet de ce test écrivait dans la colonne BDD et
+obtenait un oracle Python toujours à 0 — repéré uniquement parce que l'assertion sur l'oracle
+Python LUI-MÊME (`python_soft == -1`), pas seulement la comparaison Rust vs Python, a échoué.
+
+**Refonte de `score_course_placement` (limite d'arité des tuples PyO3)** : `Course` a dépassé les
+12 éléments qu'un tuple PyO3 0.22 supporte au maximum (`pyo3::types::tuple::tuple_conversion!`,
+vérifié directement dans le crate téléchargé) — `timeslots`/`courses`/`preferences` passent donc
+désormais par des structs nommées (`PyTimeslot`/`PyCourse`/`PyPreference`, extraites PAR ATTRIBUT
+via `#[derive(FromPyObject)]`) plutôt que des tuples positionnels. Côté test, `_rust_ts`/
+`_rust_course`/`_rust_pref` retournent un `types.SimpleNamespace` plutôt qu'un tuple — aucun des
+tests déjà écrits n'a eu besoin d'être modifié au-delà de ces 3 fonctions utilitaires.
+
+**Incident disque pendant cet incrément** : le disque de la session était plein à 99 % (le
+dossier `target/` du workspace, régénéré à chaque `cargo check`/`maturin develop` de toute cette
+session, avait atteint 5,6 Go) — l'installation du module via `maturin develop` échouait
+SILENCIEUSEMENT (`pip`/`maturin` annonçait `exit code 0` malgré un vrai échec `OSError: [Errno 28]
+No space left on device`, `pip` annulant l'installation et restaurant l'ancien `.so` en rollback).
+Les tests Rust échouaient donc avec une erreur de signature obsolète, qui n'avait RIEN à voir avec
+le vrai problème — `cargo clean` (6,5 Go libérés) puis un nouveau `maturin develop` a résolu
+l'incident. À surveiller : `target/` grossira à nouveau, `cargo clean` est sûr et gratuit (tout se
+recompile) si l'espace disque redevient critique.
+
+Suite verte (999 tests, 10 différentiels `*_matches_rust_port`).
+
+Reste donc, pour COURSE_PLACEMENT : ~50 contraintes réelles (`group_link_conflict`
 suit un motif proche mais à 3 entités, `PlanningClassPartLink` compris, pas encore porté) ; les
 contraintes `teacher_max_*`/`division_max_*`
 groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/

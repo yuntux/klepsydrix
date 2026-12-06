@@ -38,6 +38,17 @@ cd backend/app/solver/solverforge_engine/rust
 PYO3_PYTHON=../../../../.venv/bin/python cargo check --workspace
 ```
 
+## En cas d'échec d'installation sans message d'erreur clair
+
+Si `maturin develop` affiche `Installed ...` (ou `exit code 0`) mais que le module Python importé
+reste visiblement obsolète (ancienne signature, champ manquant), vérifier l'espace disque
+(`df -h /`) avant de chercher plus loin : `pip`, appelé par `maturin` pour l'installation,
+peut échouer sur `OSError: [Errno 28] No space left on device`, annuler l'installation en
+restaurant l'ancien `.so`, et malgré ça ne PAS faire remonter un code de sortie non-nul au script
+appelant — un vrai échec peut donc passer pour un succès. `target/` (ce workspace) grossit vite au
+fil des itérations (`cargo check`/`maturin develop` répétés) ; `cargo clean` (depuis ce dossier)
+libère tout sans risque, tout se recompile normalement derrière.
+
 ## Statut du portage (voir plan_migration_multi_solver.md §2.2 pour le détail)
 
 - ✅ `course_placement::{weeks_overlap, periods_overlap, hierarchy_overlap, courses_overlap_in_time}`
@@ -47,18 +58,22 @@ PYO3_PYTHON=../../../../.venv/bin/python cargo check --workspace
   jamais par un nouveau test Rust.
 - ✅ `course_placement::{penalize_unassigned_course, teacher_conflict, non_teaching_staff_conflict,
   division_conflict, leaf_classroom_conflict, leaf_classroom_unsuited, course_day_overflow,
-  course_break_overlap}` — 8 contraintes RÉELLES portées, écrites avec le DSL `ConstraintFactory`
-  du vrai crate `solverforge`. `Timeslot` et `Preference` sont deux `#[problem_fact]` séparés
-  (comme les vraies `PlanningTimeslot`/`PlanningPreference` côté Python), résolus depuis `Course`
-  via jointure (`equal_bi` pour le premier `.join()` d'une chaîne, `equal_on`/`Pair` au-delà, voir
-  le docstring de `domain.rs`/`constraints.rs`). Vérifiées par
-  `klepsydrix_solver_py.score_course_placement` (toutes les contraintes actives, score PAR
+  course_break_overlap, stability_penalty, student_group_subject_variety,
+  teacher_time_efficiency, division_time_efficiency}` — 12 contraintes RÉELLES portées, écrites
+  avec le DSL `ConstraintFactory` du vrai crate `solverforge`. `Timeslot` et `Preference` sont deux
+  `#[problem_fact]` séparés (comme les vraies `PlanningTimeslot`/`PlanningPreference` côté
+  Python), résolus depuis `Course` via jointure (`equal_bi` pour le premier `.join()` d'une
+  chaîne, `equal_on`/`Pair` au-delà, voir le docstring de `domain.rs`/`constraints.rs`). Vérifiées
+  par `klepsydrix_solver_py.score_course_placement` (toutes les contraintes actives, score PAR
   CONTRAINTE) comparé à `calculate_course_heatmap`/`explain_timetable_score` côté Python
   (`test_*_matches_rust_port` de `test_solver.py`, en réutilisant les fixtures Python déjà
-  existantes pour `leaf_classroom_*`).
+  existantes quand il y en a une).
+  **`score_course_placement` prend désormais des objets à attributs nommés** (`types.
+  SimpleNamespace` côté test, `#[derive(FromPyObject)]` par attribut côté Rust), pas des tuples
+  positionnels — `Course` a dépassé la limite de 12 éléments d'un tuple PyO3 0.22.
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
   total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
-  d'une version antérieure de ce fichier était fausse), ~54 restantes. `group_link_conflict` suit
+  d'une version antérieure de ce fichier était fausse), ~50 restantes. `group_link_conflict` suit
   un motif proche (pair-join) mais à 3 entités, `PlanningClassPartLink` compris — pas encore
   porté ; les contraintes `teacher_max_*`/`division_max_*` (groupement par
   demi-journée) demanderont le motif `IndexedPresence`/`group_by` (voir `tests/readme_examples/

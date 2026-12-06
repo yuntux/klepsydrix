@@ -1,3 +1,5 @@
+import types
+
 import pytest
 from sqlalchemy.orm import sessionmaker, Session
 from backend.app.models.base import Base
@@ -2334,22 +2336,42 @@ def test_rooms_overlap_matrix(engine):
 # =====================================================================================
 
 def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440, morning_break_minutes=None, afternoon_break_minutes=None):
-    """Construit un tuple Timeslot pour `klepsydrix_solver_py.score_course_placement` — valeurs par
-    défaut (`absolute_end_of_day` loin, pas de récréation) choisies pour ne déclencher aucune autre
-    contrainte que celle visée par le test appelant, maintenant que `define_constraints` en active
+    """Construit un objet Timeslot pour `klepsydrix_solver_py.score_course_placement` — un
+    `types.SimpleNamespace` À ATTRIBUTS NOMMÉS, pas un tuple positionnel : `PyTimeslot`/`PyCourse`/
+    `PyPreference` côté Rust (`klepsydrix_solver_py/src/course_placement.rs`) extraient par
+    attribut (`#[derive(FromPyObject)]` sans `#[pyo3(item)]`), nécessaire depuis que `Course` a
+    dépassé la limite de 12 éléments d'un tuple PyO3 (`pyo3::types::tuple::tuple_conversion!`).
+    Valeurs par défaut (`absolute_end_of_day` loin, pas de récréation) choisies pour ne déclencher
+    aucune autre contrainte que celle visée par le test appelant, `define_constraints` en activant
     plusieurs à la fois (voir les tests ci-dessous, qui lisent le score PAR CONTRAINTE dans le dict
     retourné plutôt que le total, précisément pour rester isolés des autres contraintes actives)."""
-    return (index, day_of_week, minutes_from_midnight, absolute_end_of_day, morning_break_minutes, afternoon_break_minutes)
+    return types.SimpleNamespace(
+        index=index, day_of_week=day_of_week, minutes_from_midnight=minutes_from_midnight,
+        absolute_end_of_day=absolute_end_of_day, morning_break_minutes=morning_break_minutes,
+        afternoon_break_minutes=afternoon_break_minutes,
+    )
 
 
-def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), leaf_classroom_ids=(), forbid_break_overlap=False):
-    """Construit un tuple Course pour `klepsydrix_solver_py.score_course_placement`."""
-    return (id, parent_id, duration_minutes, period_mask, week_type, list(teacher_ids), list(non_teaching_staff_ids), list(division_ids), list(leaf_classroom_ids), forbid_break_overlap, timeslot_idx)
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), forbid_break_overlap=False, original_timeslot_idx=None):
+    """Construit un objet Course pour `klepsydrix_solver_py.score_course_placement` (voir
+    `_rust_ts` ci-dessus pour pourquoi un `SimpleNamespace` plutôt qu'un tuple)."""
+    return types.SimpleNamespace(
+        id=id, parent_id=parent_id, subject_id=subject_id, duration_minutes=duration_minutes,
+        period_mask=period_mask, week_type=week_type, teacher_ids=list(teacher_ids),
+        non_teaching_staff_ids=list(non_teaching_staff_ids), division_ids=list(division_ids),
+        all_division_ids=list(all_division_ids), leaf_classroom_ids=list(leaf_classroom_ids),
+        forbid_break_overlap=forbid_break_overlap, original_timeslot_idx=original_timeslot_idx,
+        timeslot_idx=timeslot_idx,
+    )
 
 
 def _rust_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
-    """Construit un tuple Preference pour `klepsydrix_solver_py.score_course_placement`."""
-    return (id, resource_type, resource_id, timeslot_idx, preference_level, week_type, period_mask)
+    """Construit un objet Preference pour `klepsydrix_solver_py.score_course_placement` (voir
+    `_rust_ts` ci-dessus)."""
+    return types.SimpleNamespace(
+        id=id, resource_type=resource_type, resource_id=resource_id, timeslot_idx=timeslot_idx,
+        preference_level=preference_level, week_type=week_type, period_mask=period_mask,
+    )
 
 
 def test_teacher_conflict_matches_rust_port(db_session: Session):
@@ -2637,6 +2659,124 @@ def test_leaf_classroom_unsuited_matches_rust_port(db_session: Session):
         [_rust_pref(0, "Classroom", room.id, 0, "Unsuited", "W", 0)],
     )
     assert breakdown_no_match.get("Leaf classroom unsuited", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_stability_penalty_matches_rust_port(db_session: Session):
+    """`stability_penalty` (ONE_SOFT) : un cours dont le `timeslot` courant diffère de son
+    `original_timeslot_id`. ATTENTION, pas un champ persisté manipulable directement :
+    `course_placement_common.py::gather_course_placement_data` fixe TOUJOURS
+    `original_timeslot_id = c.timeslot_id` (l'instantané du créneau EN BASE au moment de la
+    construction du problème, voir `course_placement_common.py:468`) — écrire dans la colonne BDD
+    `Course.original_timeslot_id` n'a donc aucun effet observable via `explain_timetable_score`
+    (qui reconstruit le problème à chaque appel, réinitialisant systématiquement les deux à la
+    même valeur). La seule façon réelle de faire diverger les deux, comme le ferait le solveur en
+    déplaçant un cours en cours de résolution, est de construire le problème (capturant
+    `original_timeslot_id = ts1.id`) PUIS de muter `course.timeslot` en mémoire vers un timeslot
+    différent (ts2) avant de noter le score — même stratégie que `test_solver_prevents_day_overflow`/
+    `test_course_overlaps_break_boundary_predicate` plus haut dans ce fichier."""
+    from timefold.solver import SolutionManager
+    from backend.app.solver.timefold_engine.course_placement_adapter import _build_course_placement_problem, _get_solver_factory
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_STAB", "first_name": "Prof", "last_name": "Stab", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 2, "minutes_from_midnight": 480})
+    db_session.commit()
+
+    course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts1.id,
+    })
+    db_session.commit()
+
+    problem = _build_course_placement_problem(db_session, school.id)
+    target_p_course = next(c for c in problem.courses if c.id == course.id)
+    target_p_ts2 = next(ts for ts in problem.timeslots if ts.id == ts2.id)
+    assert target_p_course.original_timeslot_id == ts1.id  # capturé à la construction, avant mutation
+    target_p_course.timeslot = target_p_ts2
+
+    solution_manager = SolutionManager.create(_get_solver_factory())
+    score_explanation = solution_manager.explain(problem)
+    matches = {
+        cmt.constraint_ref.constraint_name: cmt.score.soft_score
+        for cmt in score_explanation.constraint_match_total_map.values()
+    }
+    python_soft = matches.get("Minimize timetable disruption", 0)
+    assert python_soft == -1
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [_rust_course(course.id, 1, duration_minutes=30, teacher_ids=[teacher.id], original_timeslot_idx=0)],
+    )
+    assert breakdown.get("Minimize timetable disruption", (0, 0, 0))[:2] == (0, python_soft)
+
+    # Cas négatif : original_timeslot_idx == timeslot_idx (pas de déplacement) — pas de pénalité.
+    _, _, breakdown_unmoved = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [_rust_course(course.id, 1, duration_minutes=30, teacher_ids=[teacher.id], original_timeslot_idx=1)],
+    )
+    assert breakdown_unmoved.get("Minimize timetable disruption", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_time_efficiency_and_variety_matches_rust_port(db_session: Session):
+    """Même fixture que `test_adjacent_same_subject_courses_reward_efficiency_and_penalize_variety`
+    ci-dessous (deux cours adjacents — écart == duration_minutes —, même matière/professeur/
+    division) : déclenche à la fois `teacher_time_efficiency`/`division_time_efficiency`
+    (récompenses) et `student_group_subject_variety` (pénalité). Les trois partagent le même
+    squelette de jointure (auto-jointure + résolution des deux `Timeslot`), vérifiées ensemble."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_EFFVARR", "first_name": "Prof", "last_name": "Effvarr", "school_id": school.id})
+    division = Division.create(db_session, {"code": "DIV_EFFVARR", "name": "Div Effvarr", "student_count": 25, "color": "#CCCCCC", "school_id": school.id})
+    db_session.commit()
+
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "division_ids": [division.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    c2 = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "division_ids": [division.id], "timeslot_id": ts2.id, "is_pinned": True,
+    })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_teacher_eff = result["matches"]["Teacher time efficiency"]["soft"]
+    python_division_eff = result["matches"]["Division time efficiency"]["soft"]
+    python_variety = result["matches"]["Student group subject variety"]["soft"]
+    assert (python_teacher_eff, python_division_eff, python_variety) == (1, 1, -1)
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [
+            _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, teacher_ids=[teacher.id], division_ids=[division.id], all_division_ids=[division.id]),
+            _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, teacher_ids=[teacher.id], division_ids=[division.id], all_division_ids=[division.id]),
+        ],
+    )
+    assert breakdown.get("Teacher time efficiency", (0, 0, 0))[:2] == (0, python_teacher_eff)
+    assert breakdown.get("Division time efficiency", (0, 0, 0))[:2] == (0, python_division_eff)
+    assert breakdown.get("Student group subject variety", (0, 0, 0))[:2] == (0, python_variety)
+
+    # Cas négatif : écart temporel différent de duration_minutes (pas adjacent) — plus aucune des
+    # trois contraintes.
+    ts3 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+    _, _, breakdown_not_adjacent = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(2, ts3.day_of_week, ts3.minutes_from_midnight)],
+        [
+            _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, teacher_ids=[teacher.id], division_ids=[division.id], all_division_ids=[division.id]),
+            _rust_course(c2.id, 2, duration_minutes=30, subject_id=subject.id, teacher_ids=[teacher.id], division_ids=[division.id], all_division_ids=[division.id]),
+        ],
+    )
+    assert breakdown_not_adjacent.get("Teacher time efficiency", (0, 0, 0))[:2] == (0, 0)
+    assert breakdown_not_adjacent.get("Division time efficiency", (0, 0, 0))[:2] == (0, 0)
+    assert breakdown_not_adjacent.get("Student group subject variety", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

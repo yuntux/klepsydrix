@@ -10,6 +10,98 @@ use pyo3::prelude::*;
 use klepsydrix_solver_core::course_placement::{Course, Preference, Schedule, Timeslot};
 use solverforge::analyze;
 
+/// Miroirs PyO3 de `Timeslot`/`Preference`/`Course` (`klepsydrix_solver_core::course_placement`)
+/// — mêmes champs, mêmes noms, mêmes types : `#[derive(FromPyObject)]` les extrait PAR ATTRIBUT
+/// (comportement par défaut, pas de `#[pyo3(item)]`), donc l'objet Python appelant doit exposer
+/// chaque champ comme ATTRIBUT (ex: `types.SimpleNamespace`), pas comme clé de dict. Un simple
+/// `From` convertit vers le vrai type du domaine (voir `score_course_placement` ci-dessus).
+#[derive(FromPyObject)]
+struct PyTimeslot {
+    index: usize,
+    day_of_week: i64,
+    minutes_from_midnight: i64,
+    absolute_end_of_day: i64,
+    morning_break_minutes: Option<i64>,
+    afternoon_break_minutes: Option<i64>,
+}
+
+impl From<PyTimeslot> for Timeslot {
+    fn from(ts: PyTimeslot) -> Self {
+        Timeslot {
+            index: ts.index,
+            day_of_week: ts.day_of_week,
+            minutes_from_midnight: ts.minutes_from_midnight,
+            absolute_end_of_day: ts.absolute_end_of_day,
+            morning_break_minutes: ts.morning_break_minutes,
+            afternoon_break_minutes: ts.afternoon_break_minutes,
+        }
+    }
+}
+
+#[derive(FromPyObject)]
+struct PyPreference {
+    id: usize,
+    resource_type: String,
+    resource_id: usize,
+    timeslot_idx: usize,
+    preference_level: String,
+    week_type: String,
+    period_mask: i64,
+}
+
+impl From<PyPreference> for Preference {
+    fn from(p: PyPreference) -> Self {
+        Preference {
+            id: p.id,
+            resource_type: p.resource_type,
+            resource_id: p.resource_id,
+            timeslot_idx: p.timeslot_idx,
+            preference_level: p.preference_level,
+            week_type: p.week_type,
+            period_mask: p.period_mask,
+        }
+    }
+}
+
+#[derive(FromPyObject)]
+struct PyCourse {
+    id: usize,
+    parent_id: Option<usize>,
+    subject_id: Option<usize>,
+    duration_minutes: i64,
+    period_mask: i64,
+    week_type: String,
+    teacher_ids: Vec<usize>,
+    non_teaching_staff_ids: Vec<usize>,
+    division_ids: Vec<usize>,
+    all_division_ids: Vec<usize>,
+    leaf_classroom_ids: Vec<usize>,
+    forbid_break_overlap: bool,
+    original_timeslot_idx: Option<usize>,
+    timeslot_idx: Option<usize>,
+}
+
+impl From<PyCourse> for Course {
+    fn from(c: PyCourse) -> Self {
+        Course {
+            id: c.id,
+            parent_id: c.parent_id,
+            subject_id: c.subject_id,
+            duration_minutes: c.duration_minutes,
+            period_mask: c.period_mask,
+            week_type: c.week_type,
+            teacher_ids: c.teacher_ids,
+            non_teaching_staff_ids: c.non_teaching_staff_ids,
+            division_ids: c.division_ids,
+            all_division_ids: c.all_division_ids,
+            leaf_classroom_ids: c.leaf_classroom_ids,
+            forbid_break_overlap: c.forbid_break_overlap,
+            original_timeslot_idx: c.original_timeslot_idx,
+            timeslot_idx: c.timeslot_idx,
+        }
+    }
+}
+
 /// Score un `Schedule` (toutes les contraintes réelles portées à date, voir
 /// `klepsydrix_solver_core::course_placement::define_constraints`) à partir de tuples scalaires
 /// `Timeslot`/`Course` — PAS encore le vrai `build_problem` (celui-ci viendra une fois
@@ -24,56 +116,25 @@ use solverforge::analyze;
 /// qu'un test puisse aller chercher directement la contrainte qu'il vérifie sans que les autres
 /// contraintes actives n'interfèrent dans l'assertion.
 ///
-/// `timeslots`/`courses` restent des tuples explicites (pas de struct nommée exposée à PyO3) : un
-/// `Timeslot` est maintenant partagé entre plusieurs cours (comme le vrai domaine), donc
-/// `Course.timeslot_idx` référence un INDEX dans `timeslots` (pas de `Timeslot` recréé par cours
-/// comme l'ancienne version de cette fonction, `score_teacher_conflict`).
+/// `timeslots`/`courses`/`preferences` sont des objets Python quelconques à attributs nommés
+/// (`types.SimpleNamespace` côté test, voir `_rust_ts`/`_rust_course`/`_rust_pref` de
+/// `test_solver.py`) extraits via `#[derive(FromPyObject)]` PAR ATTRIBUT (`obj.getattr(nom_du_
+/// champ)`, voir `PyCourse`/`PyTimeslot`/`PyPreference` plus bas) — PAS des tuples positionnels
+/// comme l'ancienne version de cette fonction (`score_teacher_conflict`) : `pyo3` 0.22 plafonne
+/// les tuples à 12 éléments (`src/types/tuple.rs::tuple_conversion!`, vérifié directement dans le
+/// crate téléchargé), et `Course` en a déjà dépassé largement ce nombre. Une struct nommée n'a pas
+/// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
+/// = un ajout nommé, jamais un décalage de position à répercuter partout).
 #[pyfunction]
 #[pyo3(signature = (timeslots, courses, preferences=Vec::new()))]
 fn score_course_placement(
-    timeslots: Vec<(usize, i64, i64, i64, Option<i64>, Option<i64>)>,
-    courses: Vec<(usize, Option<usize>, i64, i64, String, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, bool, Option<usize>)>,
-    preferences: Vec<(usize, String, usize, usize, String, String, i64)>,
+    timeslots: Vec<PyTimeslot>,
+    courses: Vec<PyCourse>,
+    preferences: Vec<PyPreference>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
-    let timeslots = timeslots
-        .into_iter()
-        .map(|(index, day_of_week, minutes_from_midnight, absolute_end_of_day, morning_break_minutes, afternoon_break_minutes)| Timeslot {
-            index,
-            day_of_week,
-            minutes_from_midnight,
-            absolute_end_of_day,
-            morning_break_minutes,
-            afternoon_break_minutes,
-        })
-        .collect();
-    let preferences = preferences
-        .into_iter()
-        .map(|(id, resource_type, resource_id, timeslot_idx, preference_level, week_type, period_mask)| Preference {
-            id,
-            resource_type,
-            resource_id,
-            timeslot_idx,
-            preference_level,
-            week_type,
-            period_mask,
-        })
-        .collect();
-    let courses = courses
-        .into_iter()
-        .map(|(id, parent_id, duration_minutes, period_mask, week_type, teacher_ids, non_teaching_staff_ids, division_ids, leaf_classroom_ids, forbid_break_overlap, timeslot_idx)| Course {
-            id,
-            parent_id,
-            duration_minutes,
-            period_mask,
-            week_type,
-            teacher_ids,
-            non_teaching_staff_ids,
-            division_ids,
-            leaf_classroom_ids,
-            forbid_break_overlap,
-            timeslot_idx,
-        })
-        .collect();
+    let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
+    let preferences = preferences.into_iter().map(Preference::from).collect();
+    let courses = courses.into_iter().map(Course::from).collect();
     let schedule = Schedule { timeslots, preferences, courses, score: None };
     let analysis = analyze(&schedule);
     let breakdown = analysis

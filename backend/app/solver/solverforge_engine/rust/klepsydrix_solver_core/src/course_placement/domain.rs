@@ -61,14 +61,26 @@ pub struct Course {
     #[planning_id]
     pub id: usize,
     pub parent_id: Option<usize>,
+    pub subject_id: Option<usize>,
     pub duration_minutes: i64,
     pub period_mask: i64,
     pub week_type: String,
     pub teacher_ids: Vec<usize>,
     pub non_teaching_staff_ids: Vec<usize>,
     pub division_ids: Vec<usize>,
+    // Champ DISTINCT de `division_ids` ci-dessus (comme `all_division_ids`/`divisions` le sont
+    // déjà côté Python — deux champs séparés sur `PlanningCourse`, pas un raccourci de portage) :
+    // `division_ids` miroir `course.divisions` (division_conflict), `all_division_ids` miroir
+    // `course.all_division_ids` (student_group_subject_variety/division_time_efficiency,
+    // constraints.rs), un agrégat distinct côté hiérarchie — à ne jamais confondre.
+    pub all_division_ids: Vec<usize>,
     pub leaf_classroom_ids: Vec<usize>,
     pub forbid_break_overlap: bool,
+    // INDEX dans `Schedule::timeslots` (même convention que `timeslot_idx`/`Preference::
+    // timeslot_idx`), PAS le `original_timeslot_id` BDD réel de l'original Python — même
+    // raisonnement que `Preference::timeslot_idx` (voir plus haut) : le mapping id BDD -> index
+    // reste un détail du futur `build_problem` réel (§2.1.b, pas encore écrit).
+    pub original_timeslot_idx: Option<usize>,
 
     #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]
     pub timeslot_idx: Option<usize>,
