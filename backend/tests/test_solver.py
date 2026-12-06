@@ -4455,17 +4455,12 @@ def test_subject_prevent_consecutive_optional_matches_rust_port(db_session: Sess
 
 
 def test_subject_weekly_order_mandatory_matches_rust_port(db_session: Session):
-    """**Bug pré-existant découvert ici, côté Python, PAS dans ce portage** : `WeeklyOrderEnum.
-    B_BEFORE_A` vaut littéralement `"b_before_a"` (minuscules, `backend/app/models/constraint.py`),
-    mais `subject_weekly_order_mandatory` (constraints.py) compare `rc.weekly_order ==
-    "B_BEFORE_A"` (MAJUSCULES) — cette contrainte ne se déclenche donc JAMAIS pour une vraie ligne
-    `SubjectToSubjectConstraint` en BDD (confirmé ci-dessous : `python_hard` reste `0` même pour un
-    scénario qui violerait la règle si la casse correspondait). Le port Rust REPRODUIT ce bug à
-    l'identique (même littéral `"B_BEFORE_A"` que le texte source Python, voir `constraints.rs`) —
-    `assert breakdown == (0, 0)` ci-dessous vérifie que le port reste fidèle à l'oracle, PAS qu'il
-    "corrige" la contrainte. Le second bloc (`rc_literal`) vérifie séparément, SANS comparaison à
-    l'oracle (impossible à atteindre par ce chemin), que la logique Rust portée fonctionnerait
-    comme le texte de `constraints.py` le décrit si la casse de l'enum était corrigée un jour."""
+    """`weekly_order="B_BEFORE_A"` (B doit précéder A) mais `c1` (sujet A) est placé AVANT `c2`
+    (sujet B, 540) — ordre inversé, viole la contrainte. Cas négatif : `c2` avant `c1`.
+    **Historique** : ce test documentait un bug pré-existant (`course_placement_common.py` lisait
+    `.value` au lieu de `.name` sur l'enum `WeeklyOrderEnum`, dont la valeur Python est en
+    minuscules alors que SQLAlchemy stocke par le NOM du membre — en majuscules — rendant cette
+    contrainte inopérante en production) ; corrigé, ce test revient à la structure normale."""
     from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     from klepsydrix_solver_py import score_course_placement
 
@@ -4484,41 +4479,28 @@ def test_subject_weekly_order_mandatory_matches_rust_port(db_session: Session):
 
     result = explain_timetable_score(db_session, school.id)
     python_hard = result["matches"]["Subject Weekly Order Mandatory"]["hard"]
-    assert python_hard == 0  # Jamais -1000 : bug de casse décrit ci-dessus.
+    assert python_hard == -1000
 
-    # rc_db : valeur réaliste telle que produite par gather_course_placement_data (minuscules) —
-    # confirme que le port Rust reste fidèle à l'oracle (0, 0), pas d'écart introduit.
-    rc_db = [_rust_rc(1, "Subject", sub1.id, target_subject_b_id=sub2.id, weekly_order="b_before_a", is_optional=False)]
+    rc = [_rust_rc(1, "Subject", sub1.id, target_subject_b_id=sub2.id, weekly_order="B_BEFORE_A", is_optional=False)]
     _, _, breakdown = score_course_placement(
         [_rust_ts(0, 1, 480), _rust_ts(1, 1, 540)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
-        [], [], [], rc_db,
+        [], [], [], rc,
     )
     assert breakdown.get("Subject Weekly Order Mandatory", (0, 0, 0))[:2] == (python_hard, 0)
 
-    # rc_literal : littéral MAJUSCULE exact de constraints.py — pas comparé à l'oracle (chemin
-    # inatteignable depuis une vraie ligne BDD), vérifie juste que la logique portée elle-même
-    # est correcte vis-à-vis du texte source.
-    rc_literal = [_rust_rc(1, "Subject", sub1.id, target_subject_b_id=sub2.id, weekly_order="B_BEFORE_A", is_optional=False)]
-    _, _, breakdown_literal = score_course_placement(
-        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 540)],
-        [_rust_course(c1.id, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
-    )
-    assert breakdown_literal.get("Subject Weekly Order Mandatory", (0, 0, 0))[:2] == (-1000, 0)
-
-    # Cas négatif (littéral correct) : c2 (B) réellement avant c1 (A) — ordre B_BEFORE_A respecté.
+    # Cas négatif : c2 (B) réellement avant c1 (A) — ordre B_BEFORE_A respecté.
     _, _, breakdown_ok = score_course_placement(
         [_rust_ts(0, 1, 540), _rust_ts(1, 1, 480)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
+        [], [], [], rc,
     )
     assert breakdown_ok.get("Subject Weekly Order Mandatory", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_subject_weekly_order_optional_matches_rust_port(db_session: Session):
-    """Identique à `test_subject_weekly_order_mandatory_matches_rust_port` (même bug de casse
-    pré-existant côté Python) sauf `is_optional=True` et `ONE_SOFT`."""
+    """Identique à `test_subject_weekly_order_mandatory_matches_rust_port` sauf `is_optional=True`
+    et `ONE_SOFT`."""
     from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     from klepsydrix_solver_py import score_course_placement
 
@@ -4537,39 +4519,29 @@ def test_subject_weekly_order_optional_matches_rust_port(db_session: Session):
 
     result = explain_timetable_score(db_session, school.id)
     python_soft = result["matches"]["Subject Weekly Order Optional"]["soft"]
-    assert python_soft == 0  # Jamais -1 : même bug de casse.
+    assert python_soft == -1
 
-    rc_db = [_rust_rc(1, "Subject", sub1.id, target_subject_b_id=sub2.id, weekly_order="b_before_a", is_optional=True)]
+    rc = [_rust_rc(1, "Subject", sub1.id, target_subject_b_id=sub2.id, weekly_order="B_BEFORE_A", is_optional=True)]
     _, _, breakdown = score_course_placement(
         [_rust_ts(0, 1, 480), _rust_ts(1, 1, 540)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
-        [], [], [], rc_db,
+        [], [], [], rc,
     )
     assert breakdown.get("Subject Weekly Order Optional", (0, 0, 0))[:2] == (0, python_soft)
-
-    rc_literal = [_rust_rc(1, "Subject", sub1.id, target_subject_b_id=sub2.id, weekly_order="B_BEFORE_A", is_optional=True)]
-    _, _, breakdown_literal = score_course_placement(
-        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 540)],
-        [_rust_course(c1.id, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
-    )
-    assert breakdown_literal.get("Subject Weekly Order Optional", (0, 0, 0))[:2] == (0, -1)
 
     _, _, breakdown_ok = score_course_placement(
         [_rust_ts(0, 1, 540), _rust_ts(1, 1, 480)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
+        [], [], [], rc,
     )
     assert breakdown_ok.get("Subject Weekly Order Optional", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_subject_max_separation_successive_days_mandatory_matches_rust_port(db_session: Session):
-    """**Même famille de bug pré-existant que `test_subject_weekly_order_mandatory_matches_rust_
-    port`** : `MaxSeparationEnum.SUCCESSIVE_DAYS` vaut `"successive_days"` (minuscules), mais
-    `subject_max_separation_successive_days_mandatory` (constraints.py) compare `rc.max_separation
-    == "SUCCESSIVE_DAYS"` (MAJUSCULES) — jamais vrai pour une vraie ligne BDD. Voir le docstring de
-    `test_subject_weekly_order_mandatory_matches_rust_port` pour la structure du test (oracle vs.
-    littéral source)."""
+    """`c1`/`c2`, MÊME sujet (auto-paire : `resource_id == target_subject_b_id`), jours 1 et 3
+    (écart > 1) — viole `max_separation="SUCCESSIVE_DAYS"`. Cas négatif : jours 1 et 2.
+    **Historique** : même bug `.value`/`.name` que `test_subject_weekly_order_mandatory_matches_
+    rust_port` ci-dessus, corrigé — voir son docstring."""
     from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     from klepsydrix_solver_py import score_course_placement
 
@@ -4588,36 +4560,28 @@ def test_subject_max_separation_successive_days_mandatory_matches_rust_port(db_s
 
     result = explain_timetable_score(db_session, school.id)
     python_hard = result["matches"]["Subject Max Separation Successive Days Mandatory"]["hard"]
-    assert python_hard == 0  # Jamais -1000 : bug de casse (voir docstring).
+    assert python_hard == -1000
 
-    rc_db = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, max_separation="successive_days", is_optional=False)]
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, max_separation="SUCCESSIVE_DAYS", is_optional=False)]
     _, _, breakdown = score_course_placement(
         [_rust_ts(0, 1, 480), _rust_ts(1, 3, 480)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1])],
-        [], [], [], rc_db,
+        [], [], [], rc,
     )
     assert breakdown.get("Subject Max Separation Successive Days Mandatory", (0, 0, 0))[:2] == (python_hard, 0)
 
-    rc_literal = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, max_separation="SUCCESSIVE_DAYS", is_optional=False)]
-    _, _, breakdown_literal = score_course_placement(
-        [_rust_ts(0, 1, 480), _rust_ts(1, 3, 480)],
-        [_rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
-    )
-    assert breakdown_literal.get("Subject Max Separation Successive Days Mandatory", (0, 0, 0))[:2] == (-1000, 0)
-
-    # Cas négatif (littéral correct) : jours 1 et 2 (écart == 1, pas > 1).
+    # Cas négatif : jours 1 et 2 (écart == 1, pas > 1).
     _, _, breakdown_ok = score_course_placement(
         [_rust_ts(0, 1, 480), _rust_ts(1, 2, 480)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
+        [], [], [], rc,
     )
     assert breakdown_ok.get("Subject Max Separation Successive Days Mandatory", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_subject_max_separation_successive_days_optional_matches_rust_port(db_session: Session):
-    """Identique à `test_subject_max_separation_successive_days_mandatory_matches_rust_port` (même
-    bug de casse pré-existant côté Python) sauf `is_optional=True` et `ONE_SOFT`."""
+    """Identique à `test_subject_max_separation_successive_days_mandatory_matches_rust_port` sauf
+    `is_optional=True` et `ONE_SOFT`."""
     from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
     from klepsydrix_solver_py import score_course_placement
 
@@ -4636,28 +4600,20 @@ def test_subject_max_separation_successive_days_optional_matches_rust_port(db_se
 
     result = explain_timetable_score(db_session, school.id)
     python_soft = result["matches"]["Subject Max Separation Successive Days Optional"]["soft"]
-    assert python_soft == 0  # Jamais -1 : même bug de casse.
+    assert python_soft == -1
 
-    rc_db = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, max_separation="successive_days", is_optional=True)]
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, max_separation="SUCCESSIVE_DAYS", is_optional=True)]
     _, _, breakdown = score_course_placement(
         [_rust_ts(0, 1, 480), _rust_ts(1, 3, 480)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1])],
-        [], [], [], rc_db,
+        [], [], [], rc,
     )
     assert breakdown.get("Subject Max Separation Successive Days Optional", (0, 0, 0))[:2] == (0, python_soft)
-
-    rc_literal = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, max_separation="SUCCESSIVE_DAYS", is_optional=True)]
-    _, _, breakdown_literal = score_course_placement(
-        [_rust_ts(0, 1, 480), _rust_ts(1, 3, 480)],
-        [_rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
-    )
-    assert breakdown_literal.get("Subject Max Separation Successive Days Optional", (0, 0, 0))[:2] == (0, -1)
 
     _, _, breakdown_ok = score_course_placement(
         [_rust_ts(0, 1, 480), _rust_ts(1, 2, 480)],
         [_rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, all_division_ids=[1]), _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, all_division_ids=[1])],
-        [], [], [], rc_literal,
+        [], [], [], rc,
     )
     assert breakdown_ok.get("Subject Max Separation Successive Days Optional", (0, 0, 0))[:2] == (0, 0)
 

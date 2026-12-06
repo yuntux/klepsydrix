@@ -181,15 +181,19 @@ libère tout sans risque, tout se recompile normalement derrière.
   `c1`/`c2`/`t1`/`t2`/`rc`) que `course_to_course_*`, réutilisant les helpers chronologiques déjà
   portés — zéro nouveau problem fact, seulement des champs ajoutés à `ResourceConstraint`/`Course`.
   **Trois lacunes identifiées à ce stade** (voir plus bas : 2 des 3 finalement résorbées).
-  **Bug Python pré-existant, sans rapport avec ce portage** : `subject_weekly_order_*`/`subject_
-  max_separation_successive_days_*` (4 contraintes) comparent des littéraux MAJUSCULES
-  (`"B_BEFORE_A"`/`"SUCCESSIVE_DAYS"`) alors que `WeeklyOrderEnum`/`MaxSeparationEnum`
-  (`backend/app/models/constraint.py`) valent en réalité `"b_before_a"`/`"successive_days"` —
-  ces 4 contraintes ne se déclenchent donc JAMAIS pour une vraie ligne BDD. Le port Rust reproduit
-  ce bug à l'identique (fidélité à l'oracle) ; les tests différentiels vérifient séparément ce
-  non-déclenchement ET, sans comparaison à l'oracle, que la logique portée correspond au texte
-  source si on lui passe le littéral exact (voir `test_subject_weekly_order_mandatory_matches_
-  rust_port`, `test_solver.py`) — signalement séparé à prévoir côté produit, hors périmètre ici.
+  **Bug Python pré-existant, sans rapport avec ce portage, CORRIGÉ depuis** : `subject_weekly_
+  order_*`/`subject_max_separation_successive_days_*` (4 contraintes) ne se déclenchaient jamais
+  pour une vraie ligne BDD. Diagnostic initial (incomplet, écarté) : `constraints.py` comparerait
+  des littéraux MAJUSCULES contre des valeurs d'enum minuscules. Diagnostic réel, affiné sur
+  demande : `constraints.py` était déjà correct (SQLAlchemy stocke un `Enum` Python par le NOM du
+  membre, MAJUSCULE, pas par `.value` — vérifié empiriquement) ; le vrai bug était dans `backend/
+  app/solver/course_placement_common.py`, qui lisait `.value` (minuscule, jamais ce qui est
+  réellement stocké) au lieu de `.name` sur ces deux champs. Corrigé par un changement de deux
+  mots dans ce seul fichier — aucun changement nécessaire côté `constraints.py` ni côté port Rust
+  (qui utilisait déjà le littéral correct), aucune migration BDD. Les tests `test_subject_weekly_
+  order_*`/`test_subject_max_separation_successive_days_*_matches_rust_port` (`test_solver.py`),
+  qui avaient une structure à deux vérifications pour documenter le bug, sont revenus à la
+  structure normale à une seule vérification.
 - ✅ **`classroom_group_capacity` (57/62) + `subject_default_incompatible_same_day` (58/62)** —
   2 des 3 lacunes précédentes finalement résorbées (sur demande explicite de réexaminer les 6
   contraintes non portées). `classroom_group_capacity` n'était PAS bloquée par une limitation du

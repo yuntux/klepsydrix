@@ -1198,25 +1198,26 @@ aussi `rust/README.md`) :
   Collectors.to_list()` (nouveau côté Rust, probablement équivalent à `collect_vec`) — complexité et
   dépendances très différentes de `subject_*`, traitée séparément plutôt que mélangée ici.
 
-**Découverte Python pré-existante, SANS RAPPORT avec ce portage (bug dans `constraints.py` lui-même,
-PAS dans le port Rust)** : `subject_weekly_order_*` et `subject_max_separation_successive_days_*`
-(4 contraintes) comparent `rc.weekly_order == "B_BEFORE_A"` / `rc.max_separation ==
-"SUCCESSIVE_DAYS"` (littéraux MAJUSCULES) — mais `WeeklyOrderEnum.B_BEFORE_A`/`MaxSeparationEnum.
-SUCCESSIVE_DAYS` (`backend/app/models/constraint.py`) valent respectivement `"b_before_a"`/
-`"successive_days"` (MINUSCULES). Ces 4 contraintes ne se déclenchent donc JAMAIS pour une vraie
-ligne `SubjectToSubjectConstraint` en base — confirmé en écrivant les tests différentiels
-(`python_hard`/`python_soft` valent `0` même pour un scénario qui violerait la règle si la casse
-correspondait). Le port Rust REPRODUIT ce bug à l'identique (même littéral que le texte source
-Python) : diverger ici en "corrigeant" la casse romprait la fidélité à l'oracle. Les tests
-(`test_subject_weekly_order_*`/`test_subject_max_separation_successive_days_*_matches_rust_port`,
-`backend/tests/test_solver.py`) vérifient donc DEUX choses séparément : (1) contre l'oracle réel,
-que Rust reste bien aussi silencieux que Python (`(0, 0)`) ; (2) sans comparaison à l'oracle
-(chemin inatteignable depuis une vraie ligne BDD), que la logique Rust portée elle-même correspond
-au texte source si on lui passe le littéral exact que `constraints.py` compare. **Ce bug Python
-mériterait un signalement séparé à l'équipe produit** (hors périmètre de ce portage, qui ne fait
-que mirrorer `constraints.py` tel quel) — `weekly_order`/`max_separation` sont des réglages exposés
-dans l'UI (`backend/app/models/constraint.py`, labels "Ordre hebdomadaire (A/B)"/"Espacement
-maximum") qui, en l'état, n'ont AUCUN effet sur le solveur réel.
+**Découverte Python pré-existante, SANS RAPPORT avec ce portage, puis CORRIGÉE** : `subject_weekly_
+order_*` et `subject_max_separation_successive_days_*` (4 contraintes) ne se déclenchaient JAMAIS
+pour une vraie ligne `SubjectToSubjectConstraint` en base — diagnostic initial (incomplet) : `rc.
+weekly_order == "B_BEFORE_A"` (littéral MAJUSCULE, `constraints.py`) ne matcherait jamais
+`WeeklyOrderEnum.B_BEFORE_A.value == "b_before_a"` (MINUSCULE, `backend/app/models/constraint.py`).
+**Diagnostic affiné sur demande explicite de l'utilisateur ("quelles sont les options pour
+corriger")** : `constraints.py` était en réalité déjà CORRECT — SQLAlchemy stocke un `Enum` Python
+par le NOM du membre (`B_BEFORE_A`), pas par sa valeur (`.value`), vérifié empiriquement par un
+aller-retour BDD. Le vrai bug était dans `backend/app/solver/course_placement_common.py`
+(`gather_course_placement_data`), qui lisait `rc.weekly_order.value`/`rc.max_separation.value`
+(MINUSCULE, jamais ce qui est réellement stocké) au lieu de `.name` (MAJUSCULE, cohérent avec
+`constraints.py`) — un bug à DEUX MOTS, sans rapport avec la casse de l'enum elle-même ni avec le
+port Rust (qui utilisait déjà, par coïncidence de fidélité au texte source, le littéral correct).
+**Corrigé** : `.value` → `.name` sur ces deux champs (+ `group_course_order`, harmonisé par
+cohérence bien qu'il n'ait jamais été affecté, `GroupCourseOrderEnum` ayant des valeurs MAJUSCULES
+identiques à ses noms). Aucun changement nécessaire côté `constraints.py`, côté port Rust, ni
+migration BDD (aucune valeur stockée ne change). Les tests `test_subject_weekly_order_*`/`test_
+subject_max_separation_successive_days_*_matches_rust_port` (`backend/tests/test_solver.py`),
+qui avaient une structure à deux vérifications pour documenter le bug (oracle silencieux +
+sanité du littéral Rust), sont revenus à la structure normale à une seule vérification.
 
 **Tentative de résorption des 6 contraintes non portées (session suivante)** : sur demande
 explicite ("relance la boucle sur les 6 contraintes non encore portées", puis "explore ça" pour

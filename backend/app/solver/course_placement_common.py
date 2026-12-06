@@ -310,9 +310,19 @@ def gather_course_placement_data(db: Session, school_id: Optional[int] = None) -
             prevent_consecutive_b_then_a=bool(rc.prevent_consecutive_b_then_a),
             max_hours_per_day=rc.max_hours_per_day,
             max_hours_per_half_day=rc.max_hours_per_half_day,
-            weekly_order=rc.weekly_order.value if rc.weekly_order else "NONE",
-            group_course_order=rc.group_course_order.value if rc.group_course_order else "NONE",
-            max_separation=rc.max_separation.value if rc.max_separation else "NONE",
+            # `.name`, PAS `.value` : SQLAlchemy stocke un `Enum` Python par le NOM du membre
+            # (`B_BEFORE_A`), pas par sa valeur (`WeeklyOrderEnum.B_BEFORE_A.value ==
+            # "b_before_a"`, en minuscules dans la définition de la classe) — vérifié
+            # empiriquement par un aller-retour BDD. `constraints.py` (subject_weekly_order_*/
+            # subject_max_separation_successive_days_*) compare contre des littéraux MAJUSCULES
+            # (`"B_BEFORE_A"`, `"SUCCESSIVE_DAYS"`), donc `.value` ici produisait une chaîne qui
+            # ne correspondait JAMAIS à ce qui est réellement stocké — ces 4 contraintes ne se
+            # déclenchaient donc jamais en production. `group_course_order` était déjà correct en
+            # pratique (`GroupCourseOrderEnum` a des valeurs MAJUSCULES identiques à leurs noms),
+            # mais harmonisé en `.name` ici aussi par cohérence/robustesse.
+            weekly_order=rc.weekly_order.name if rc.weekly_order else "NONE",
+            group_course_order=rc.group_course_order.name if rc.group_course_order else "NONE",
+            max_separation=rc.max_separation.name if rc.max_separation else "NONE",
             division_ids=[d.id for d in rc.divisions] if rc.divisions else [],
             max_hours_per_am=None,
             max_hours_per_pm=None,
