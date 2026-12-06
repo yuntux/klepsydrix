@@ -3147,16 +3147,400 @@ pub fn classroom_group_capacity() -> impl IncrementalConstraint<Schedule, HardSo
         .named("Classroom group capacity")
 }
 
-/// **Non portées, délibérément** (voir plan_migration_multi_solver.md/README.md pour le détail
-/// complet des limitations de `solverforge` rencontrées) :
-/// - `subject_group_course_order_group_before_or_after_{mandatory,optional}` et leur variante
-///   `_fortnight` (4 contraintes) — nécessitent 3 `Course` + leurs 3 `Timeslot` résolus + 1
-///   `ResourceConstraint` = 7 entités jointes simultanément ; l'arité maximale du crate est 5
-///   ("penta", voir `course_to_course_*` plus haut), dépassée de 2 — confirmé qu'il n'existe PAS
-///   de mécanisme de "réduction d'arité" via projection pour ce cas (`BiConstraintStream::
-///   project()` ne permet qu'un self-join ultérieur contre LE MÊME type projeté, pas une
-///   réintégration dans le système `for_each`/`.join()` à entités hétérogènes). Ce sont désormais
-///   les SEULES contraintes réelles de COURSE_PLACEMENT non portées.
+/// Miroir de `constraints.py::subject_group_course_order_group_before_or_after_mandatory` —
+/// 7 entités (`c1`/`c2`/`c3`/`rc`/`t1`/`t2`/`t3`), initialement cru impossible ("penta" plafonne à
+/// 5) jusqu'à la relecture du guide `docs/constraints.md` du dépôt `solverforge` (section
+/// "Arity") : **il n'y a PAS de plafond d'arité** — `Bi`/`Tri`/`Quad`/`Penta` ne sont que des
+/// "adaptateurs ergonomiques" à accesseurs écrits à la main ; au-delà, `Penta::join()` (PAS
+/// `BiConstraintStream::project()`, piste explorée et écartée au cycle précédent) continue la
+/// chaîne dans un `Chain` "arity-free" (`stream::chain_stream`) dont `.join()` imbrique autant de
+/// `JoinNode` que nécessaire. **Changement de forme des closures** passé ce point : `Chain::
+/// filter`/`penalize` ne prennent plus des arguments APLATIS (un par entité, comme `Bi`..`Penta`)
+/// mais la ROW ENTIÈRE déjà accumulée en UN seul paramètre (`Fn(&S, &O::View<'_>) -> _`,
+/// `FilterPredicate`/le type du poids l'exigent) — accès aux champs via `.left`/`.right.entity`,
+/// même logique que les clés `equal_on` déjà utilisées partout dans ce fichier pour les jointures
+/// au-delà de la première, juste étendue à TOUTE la ligne plutôt qu'à une seule clé. Stratégie
+/// adoptée ici : rester en closures APLATIES tant que l'arité le permet (`c1`→`c2`→`c3`→`rc` =
+/// Quad, où TOUT le filtrage qui ne dépend pas d'un `Timeslot` est fait — `rc.resource_id ==
+/// rc.target_subject_b_id`, `courses_match_rc_divisions` ×2, `group_course_order`, `is_optional`)
+/// avant d'entrer dans `t1`→`t2`→`t3` (Penta puis Chain), où le SEUL filtre restant
+/// (`is_not_chronologically_before` sur les 3 `Timeslot`, PAS besoin de `c1`/`c2`/`c3`/`rc` à ce
+/// stade) n'a besoin d'extraire que `t1`/`t2`/`t3` de la row — bien plus simple que de déplier les
+/// 7 entités d'un coup.
+pub fn subject_group_course_order_group_before_or_after_mandatory() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |c1: &Course, c2: &Course| c1.subject_id == c2.subject_id,
+        ))
+        .filter(|c1: &Course, c2: &Course| {
+            c1.id < c2.id && c2.timeslot_idx.is_some() && !c2.class_part_ids.is_empty()
+        })
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            filtering_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>, c3: &Leaf<'_, Course>| {
+                    row.left.entity.subject_id == c3.entity.subject_id
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course| {
+            c3.timeslot_idx.is_some() && c3.is_full_class && !c1.is_full_class && !c2.is_full_class
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Subject"
+                        && row.left.left.entity.subject_id == Some(rc.entity.resource_id)
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course, rc: &ResourceConstraint| {
+            Some(rc.resource_id) == rc.target_subject_b_id
+                && courses_match_rc_divisions(c1, c3, rc)
+                && courses_match_rc_divisions(c2, c3, rc)
+                && rc.group_course_order == "GROUP_BEFORE_OR_AFTER"
+                && !rc.is_optional
+        })
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>| {
+                    row.left.left.left.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<
+                        Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                        Leaf<'_, Timeslot>,
+                    >,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_schedule: &Schedule, row: &Pair<
+            Pair<
+                Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >,
+                Leaf<'_, Timeslot>,
+            >,
+            Leaf<'_, Timeslot>,
+        >| {
+            let t1 = row.left.left.right.entity;
+            let t2 = row.left.right.entity;
+            let t3 = row.right.entity;
+            (!is_not_chronologically_before(t1, t3) && !is_not_chronologically_before(t3, t2))
+                || (!is_not_chronologically_before(t2, t3) && !is_not_chronologically_before(t3, t1))
+        })
+        .penalize(|_schedule: &Schedule, _row: &_| HardSoftScore::of_hard(1000))
+        .named("Subject Group Course Order Group Before Or After Mandatory")
+}
+
+/// Miroir de `constraints.py::subject_group_course_order_group_before_or_after_optional` —
+/// identique à `subject_group_course_order_group_before_or_after_mandatory` sauf `rc.is_optional`
+/// et `ONE_SOFT`.
+pub fn subject_group_course_order_group_before_or_after_optional() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |c1: &Course, c2: &Course| c1.subject_id == c2.subject_id,
+        ))
+        .filter(|c1: &Course, c2: &Course| {
+            c1.id < c2.id && c2.timeslot_idx.is_some() && !c2.class_part_ids.is_empty()
+        })
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            filtering_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>, c3: &Leaf<'_, Course>| {
+                    row.left.entity.subject_id == c3.entity.subject_id
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course| {
+            c3.timeslot_idx.is_some() && c3.is_full_class && !c1.is_full_class && !c2.is_full_class
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Subject"
+                        && row.left.left.entity.subject_id == Some(rc.entity.resource_id)
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course, rc: &ResourceConstraint| {
+            Some(rc.resource_id) == rc.target_subject_b_id
+                && courses_match_rc_divisions(c1, c3, rc)
+                && courses_match_rc_divisions(c2, c3, rc)
+                && rc.group_course_order == "GROUP_BEFORE_OR_AFTER"
+                && rc.is_optional
+        })
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>| {
+                    row.left.left.left.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<
+                        Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                        Leaf<'_, Timeslot>,
+                    >,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_schedule: &Schedule, row: &Pair<
+            Pair<
+                Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >,
+                Leaf<'_, Timeslot>,
+            >,
+            Leaf<'_, Timeslot>,
+        >| {
+            let t1 = row.left.left.right.entity;
+            let t2 = row.left.right.entity;
+            let t3 = row.right.entity;
+            (!is_not_chronologically_before(t1, t3) && !is_not_chronologically_before(t3, t2))
+                || (!is_not_chronologically_before(t2, t3) && !is_not_chronologically_before(t3, t1))
+        })
+        .penalize(|_schedule: &Schedule, _row: &_| HardSoftScore::ONE_SOFT)
+        .named("Subject Group Course Order Group Before Or After Optional")
+}
+
+/// Miroir de `constraints.py::subject_group_course_order_group_before_or_after_fortnight_
+/// mandatory` — même squelette à 7 entités que `subject_group_course_order_group_before_or_
+/// after_mandatory`, seul le `.filter()` final change (`group_course_order ==
+/// "GROUP_BEFORE_OR_AFTER_FORTNIGHT"`, et les paires comparées dans la disjonction finale sont
+/// `(c1,c3)+(c2,c3)` / `(c3,c1)+(c3,c2)`, PAS `(c1,c3)+(c3,c2)` / `(c2,c3)+(c3,c1)`).
+pub fn subject_group_course_order_group_before_or_after_fortnight_mandatory() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |c1: &Course, c2: &Course| c1.subject_id == c2.subject_id,
+        ))
+        .filter(|c1: &Course, c2: &Course| {
+            c1.id < c2.id && c2.timeslot_idx.is_some() && !c2.class_part_ids.is_empty()
+        })
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            filtering_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>, c3: &Leaf<'_, Course>| {
+                    row.left.entity.subject_id == c3.entity.subject_id
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course| {
+            c3.timeslot_idx.is_some() && c3.is_full_class && !c1.is_full_class && !c2.is_full_class
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Subject"
+                        && row.left.left.entity.subject_id == Some(rc.entity.resource_id)
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course, rc: &ResourceConstraint| {
+            Some(rc.resource_id) == rc.target_subject_b_id
+                && courses_match_rc_divisions(c1, c3, rc)
+                && courses_match_rc_divisions(c2, c3, rc)
+                && rc.group_course_order == "GROUP_BEFORE_OR_AFTER_FORTNIGHT"
+                && !rc.is_optional
+        })
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>| {
+                    row.left.left.left.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<
+                        Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                        Leaf<'_, Timeslot>,
+                    >,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_schedule: &Schedule, row: &Pair<
+            Pair<
+                Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >,
+                Leaf<'_, Timeslot>,
+            >,
+            Leaf<'_, Timeslot>,
+        >| {
+            let t1 = row.left.left.right.entity;
+            let t2 = row.left.right.entity;
+            let t3 = row.right.entity;
+            (!is_not_chronologically_before(t1, t3) && !is_not_chronologically_before(t2, t3))
+                || (!is_not_chronologically_before(t3, t1) && !is_not_chronologically_before(t3, t2))
+        })
+        .penalize(|_schedule: &Schedule, _row: &_| HardSoftScore::of_hard(1000))
+        .named("Subject Group Course Order Group Before Or After Fortnight Mandatory")
+}
+
+/// Miroir de `constraints.py::subject_group_course_order_group_before_or_after_fortnight_
+/// optional` — identique à `subject_group_course_order_group_before_or_after_fortnight_mandatory`
+/// sauf `rc.is_optional` et `ONE_SOFT`.
+pub fn subject_group_course_order_group_before_or_after_fortnight_optional() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::courses())
+        .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |c1: &Course, c2: &Course| c1.subject_id == c2.subject_id,
+        ))
+        .filter(|c1: &Course, c2: &Course| {
+            c1.id < c2.id && c2.timeslot_idx.is_some() && !c2.class_part_ids.is_empty()
+        })
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            filtering_on(
+                |row: &Pair<Leaf<'_, Course>, Leaf<'_, Course>>, c3: &Leaf<'_, Course>| {
+                    row.left.entity.subject_id == c3.entity.subject_id
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course| {
+            c3.timeslot_idx.is_some() && c3.is_full_class && !c1.is_full_class && !c2.is_full_class
+        })
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Subject"
+                        && row.left.left.entity.subject_id == Some(rc.entity.resource_id)
+                },
+            ),
+        ))
+        .filter(|c1: &Course, c2: &Course, c3: &Course, rc: &ResourceConstraint| {
+            Some(rc.resource_id) == rc.target_subject_b_id
+                && courses_match_rc_divisions(c1, c3, rc)
+                && courses_match_rc_divisions(c2, c3, rc)
+                && rc.group_course_order == "GROUP_BEFORE_OR_AFTER_FORTNIGHT"
+                && rc.is_optional
+        })
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>| {
+                    row.left.left.left.entity.timeslot_idx
+                },
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<
+                    Pair<
+                        Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                        Leaf<'_, Timeslot>,
+                    >,
+                    Leaf<'_, Timeslot>,
+                >| row.left.left.left.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .filter(|_schedule: &Schedule, row: &Pair<
+            Pair<
+                Pair<
+                    Pair<Pair<Pair<Leaf<'_, Course>, Leaf<'_, Course>>, Leaf<'_, Course>>, Leaf<'_, ResourceConstraint>>,
+                    Leaf<'_, Timeslot>,
+                >,
+                Leaf<'_, Timeslot>,
+            >,
+            Leaf<'_, Timeslot>,
+        >| {
+            let t1 = row.left.left.right.entity;
+            let t2 = row.left.right.entity;
+            let t3 = row.right.entity;
+            (!is_not_chronologically_before(t1, t3) && !is_not_chronologically_before(t2, t3))
+                || (!is_not_chronologically_before(t3, t1) && !is_not_chronologically_before(t3, t2))
+        })
+        .penalize(|_schedule: &Schedule, _row: &_| HardSoftScore::ONE_SOFT)
+        .named("Subject Group Course Order Group Before Or After Fortnight Optional")
+}
 /// `impl_constraint_set_for_tuple!` (crate `solverforge-scoring`, `api/constraint_set/tuple.rs`)
 /// n'est instancié QUE pour des tuples de taille 1 à 32 (`C0`..`C31`) — dépassé pour la première
 /// fois par cette famille (32 contraintes avant `course_to_course_*`, + 8 ici = 40). Un tuple de
@@ -3231,6 +3615,10 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
             subject_default_incompatible_same_day_base(),
             subject_default_incompatible_same_day_override_cancel(),
             classroom_group_capacity(),
+            subject_group_course_order_group_before_or_after_mandatory(),
+            subject_group_course_order_group_before_or_after_optional(),
+            subject_group_course_order_group_before_or_after_fortnight_mandatory(),
+            subject_group_course_order_group_before_or_after_fortnight_optional(),
         ),
     )
 }

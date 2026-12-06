@@ -216,16 +216,36 @@ libère tout sans risque, tout se recompile normalement derrière.
   course_placement` a dû sommer les scores par nom (`fold`, pas `.collect()` direct) pour ne pas
   perdre silencieusement l'une des deux entrées au nom dupliqué — première fois que ce portage
   introduit deux contraintes Rust de même nom.
-- ⏳ Les 4 variantes `subject_group_course_order_group_before_or_after_*`/`_fortnight_*` restent
-  bloquées, confirmé après recherche approfondie (même piste "réduction d'arité via projection"
-  examinée et écartée ci-dessus) : 3 `Course`+3 `Timeslot`+1 `ResourceConstraint` = 7 entités,
-  au-delà de l'arité max "penta"=5 du crate (0.32.0 n'a pas de `hexa_stream.rs`/`hepta_stream.rs`).
-  Ce sont désormais **les SEULES contraintes réelles de COURSE_PLACEMENT non portées**.
-- ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
-  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié), **58/62 portées**,
-  4 restantes (les `group_before_or_after`/`fortnight` ci-dessus).
+- ✅ **Les 4 derniers (`subject_group_course_order_group_before_or_after_{mandatory,optional}` +
+  `_fortnight_*`) finalement portés aussi — 62/62, COURSE_PLACEMENT COMPLET.** Sur demande
+  explicite d'"explorer" les options avant d'abandonner (plutôt qu'attendre une future version du
+  crate ou sortir du système de contraintes) : relecture du guide `docs/constraints.md` du dépôt
+  GitHub `solverforge` lui-même (section "Arity") — **le crate 0.32.0 déjà installé n'a PAS de
+  plafond d'arité**. `Bi`/`Tri`/`Quad`/`Penta` ne sont que des adaptateurs ergonomiques à
+  accesseurs écrits à la main ; au-delà, `Penta::join()` continue la chaîne dans un `Chain`
+  "arity-free" (`solverforge_scoring::stream::chain_stream`, un fichier absent de l'inventaire du
+  cycle précédent — seuls `bi/tri/quad/penta_stream.rs` avaient été examinés) dont `.join()`
+  imbrique autant de `JoinNode` que nécessaire. La piste "réduction d'arité via projection"
+  (`BiConstraintStream::project()`), explorée et écartée au cycle précédent, n'était pas la bonne
+  lecture du problème — il n'y avait pas besoin de réduire l'arité, juste de continuer au-delà de
+  "penta" par un mécanisme différent. **Changement de forme des closures passé ce point** :
+  `Chain::filter`/`penalize` prennent la ROW ENTIÈRE accumulée en un seul paramètre (`Fn(&S,
+  &View) -> _`), pas des arguments aplatis — accès via `.left`/`.right.entity`, même logique que
+  les clés `equal_on` déjà utilisées partout dans ce fichier, juste étendue à toute la ligne.
+  Stratégie : rester en closures aplaties tant que l'arité le permet (`c1`→`c2`→`c3`→`rc` = Quad,
+  tout le filtrage indépendant des `Timeslot` s'y fait) avant d'entrer dans `t1`→`t2`→`t3` (Penta
+  puis Chain), où le seul filtre restant n'a besoin que de `t1`/`t2`/`t3`. **Bug auto-détecté par
+  les tests différentiels** (pas une limite du crate, une erreur de calcul manuel) : deux chemins
+  `.left`/`.right` dans les clés de jointure vers `t2`/`t3` avaient UN `.left` de trop (calculés à
+  la main sur une structure `Pair` imbriquée à 6-7 niveaux) — compilait sans erreur mais ne
+  matchait jamais, repéré par les 4 tests différentiels retournant `(0, 0)`. Corrigé en recomptant
+  la profondeur niveau par niveau plutôt qu'en extrapolant depuis le motif des jointures
+  précédentes.
+- ✅ **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle
+  Timefold.**
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
-  une fois COURSE_PLACEMENT intégralement validé en Rust.
+  maintenant que COURSE_PLACEMENT est intégralement validé en Rust (plus aucune dépendance
+  manquante).
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code
   Python qui implémenterait le contrat `SolverEngine` côté SolverForge, avec un vrai `build_problem`
   branché sur `course_placement_common.gather_course_placement_data`, et un vrai `run_solve` via

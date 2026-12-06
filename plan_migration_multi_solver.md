@@ -1219,8 +1219,9 @@ dans l'UI (`backend/app/models/constraint.py`, labels "Ordre hebdomadaire (A/B)"
 maximum") qui, en l'état, n'ont AUCUN effet sur le solveur réel.
 
 **Tentative de résorption des 6 contraintes non portées (session suivante)** : sur demande
-explicite ("relance la boucle sur les 6 contraintes non encore portées"), investigation
-approfondie de chacune plutôt que de les laisser documentées telles quelles.
+explicite ("relance la boucle sur les 6 contraintes non encore portées", puis "explore ça" pour
+les 4 restées bloquées), investigation approfondie de chacune plutôt que de les laisser
+documentées telles quelles — au final, les 6 ont pu être portées (voir plus bas).
 
 **2 sur 6 effectivement portées** :
 - **`Classroom group capacity` (57/62)** — PAS bloquée par une limitation d'API, juste par la
@@ -1262,24 +1263,43 @@ approfondie de chacune plutôt que de les laisser documentées telles quelles.
   l'une des deux entrées au nom dupliqué — première fois que ce portage introduit délibérément
   deux contraintes Rust de même nom, documenté comme tel.
 
-**4 sur 6 restent bloquées, confirmé après recherche approfondie, pas de solution trouvée** :
-`subject_group_course_order_group_before_or_after_{mandatory,optional}` et leur variante
-`_fortnight` — nécessitent 3 `Course` + leurs 3 `Timeslot` résolus + 1 `ResourceConstraint` = 7
-entités jointes simultanément (`_is_not_chronologically_before` appelée sur 3 paires différentes
-parmi {c1,c2,c3}, chacune ayant besoin de son propre `Timeslot` résolu pour `day_of_week`/
-`minutes_from_midnight` — aucune de ces valeurs n'est dupliquée sur `Course` lui-même, c'est une
-PlanningVariable qui change pendant la résolution). L'arité maximale du crate est 5 ("penta") ;
-la piste de la "réduction d'arité via projection" (`BiConstraintStream::project()`) a été
-examinée en détail ce cycle et ne s'applique PAS à ce cas (voir le paragraphe `Classroom group
-capacity`/`subject_default_incompatible_same_day` ci-dessus) — aucune autre piste identifiée dans
-cette version du crate (0.32.0 : pas de `hexa_stream.rs`/`hepta_stream.rs`, le système `bi/tri/
-quad/penta_stream` est généré par une macro qui s'arrête à 5). Ces 4 contraintes restent donc
-**les seules contraintes réelles de COURSE_PLACEMENT non portées** (58/62 portées, 4 restantes).
+**Les 4 derniers (`subject_group_course_order_group_before_or_after_{mandatory,optional}` et leur
+variante `_fortnight`) finalement portés aussi, sur demande explicite de "explorer" les options
+avant d'abandonner — 62/62, COURSE_PLACEMENT COMPLET.** La piste qui a débloqué le cas (7 entités
+: `c1`/`c2`/`c3`/`rc`/`t1`/`t2`/`t3`) n'était ni "attendre une future version du crate" ni "sortir
+du système de contraintes" (les deux options proposées avant d'explorer) : relecture du guide
+`docs/constraints.md` du dépôt GitHub `solverforge` lui-même (section "Arity") — **le crate
+0.32.0 déjà installé n'a PAS de plafond d'arité**. `Bi`/`Tri`/`Quad`/`Penta` ne sont que des
+"adaptateurs ergonomiques" à accesseurs écrits à la main ; au-delà, `Penta::join()` continue la
+chaîne dans un `Chain` "arity-free" (`solverforge_scoring::stream::chain_stream`, absent de
+l'inventaire du cycle précédent — seuls `bi/tri/quad/penta_stream.rs` avaient été examinés, pas
+`chain_stream.rs`) dont `.join()` imbrique autant de `JoinNode` que nécessaire, sans ceiling. La
+piste "réduction d'arité via projection" (`BiConstraintStream::project()`), explorée et écartée au
+cycle précédent, n'était donc pas la bonne lecture du problème — la vraie réponse n'avait pas
+besoin de réduire l'arité du tout, juste de continuer au-delà de "penta" par un mécanisme différent
+(non-ergonomique : la row entière, pas des arguments aplatis).
 
-Reste donc, pour COURSE_PLACEMENT : 4 contraintes réelles non portées (les 4 `group_before_or_
-after`/`fortnight` ci-dessus, bloquées par l'arité maximale du crate — aucune autre piste connue
-à ce stade). Reste aussi, toujours pas démarré : `classroom_assignment/` (dépend de COURSE_
-PLACEMENT terminé), §2.1.b (les adaptateurs
+**Changement de forme des closures passé ce point** : `Chain::filter`/`penalize` ne prennent plus
+des arguments aplatis (un par entité) mais la ROW ENTIÈRE déjà accumulée en un seul paramètre
+(`Fn(&S, &View) -> _`) — accès aux champs via `.left`/`.right.entity`, même logique que les clés
+`equal_on` déjà utilisées partout dans ce fichier pour les jointures au-delà de la première, juste
+étendue à toute la ligne. Stratégie : rester en closures aplaties tant que l'arité le permet
+(`c1`→`c2`→`c3`→`rc` = Quad, où tout le filtrage NE dépendant PAS d'un `Timeslot` est fait) avant
+d'entrer dans `t1`→`t2`→`t3` (Penta puis Chain), où le seul filtre restant (`is_not_chronologically_
+before` sur les 3 `Timeslot`) n'a besoin d'extraire que `t1`/`t2`/`t3` de la row. **Bug auto-détecté
+par les tests différentiels** (pas une limite du crate, une simple erreur de calcul manuel) : deux
+des chemins d'accès `.left`/`.right` dans les extracteurs de clé des jointures vers `t2`/`t3`
+avaient UN `.left` de trop (calculés à la main sur une structure `Pair` imbriquée à 6-7 niveaux,
+piège attendu et explicitement anticipé dans le docstring de la fonction avant même d'écrire le
+code) — compilait sans erreur (les types s'alignaient quand même, `.left`/`.right` renvoyant
+toujours un type valide à chaque niveau) mais ne matchait JAMAIS aucune ligne silencieusement,
+repéré par les 4 tests différentiels retournant `(0, 0)` au lieu du score attendu. Corrigé en
+recomptant la profondeur `Pair` niveau par niveau plutôt qu'en extrapolant depuis le motif des
+jointures précédentes.
+
+**COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle Timefold.**
+Reste, toujours pas démarré : `classroom_assignment/` (dépend de COURSE_PLACEMENT terminé — PLUS
+AUCUNE dépendance manquante désormais), §2.1.b (les adaptateurs
 `solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_course_placement` n'est
 qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification
 de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée

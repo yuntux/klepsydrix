@@ -4859,6 +4859,202 @@ def test_subject_group_course_order_group_after_optional_matches_rust_port(db_se
     assert breakdown_ok.get("Subject Group Course Order Group After Optional", (0, 0, 0))[:2] == (0, 0)
 
 
+def test_subject_group_course_order_group_before_or_after_mandatory_matches_rust_port(db_session: Session):
+    """7 entités (`c1`/`c2`/`c3`/`rc`/`t1`/`t2`/`t3`) — PREMIÈRE contrainte de ce portage à
+    dépasser l'arité "penta" (5), via le `Chain` "arity-free" du crate (voir le docstring de
+    `subject_group_course_order_group_before_or_after_mandatory`, constraints.rs, pour l'API).
+    `c1`/`c2` (parties de classe, même sujet) + `c3` (classe entière, même sujet) : `c3`
+    SANDWICHÉE entre `c1` (480) et `c2` (600) à 540 — viole `GROUP_BEFORE_OR_AFTER` (la règle veut
+    la classe entière à une EXTRÉMITÉ, jamais entre les deux parties). Cas négatif : `c3` à une
+    extrémité (900, après les deux)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    SubjectToSubjectConstraint.create(db_session, {
+        "target_subject_a_id": subject.id, "target_subject_b_id": subject.id,
+        "group_course_order": "GROUP_BEFORE_OR_AFTER", "is_optional": False,
+    })
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+    ts3 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+    division = Division.create(db_session, {"code": f"DIV_GBOA_RP_{ts1.id}", "name": "Div Gboa Rp", "school_id": school.id})
+    partition = Partition.create(db_session, {"code": f"PART_GBOA_RP_{ts1.id}", "name": "Partition Gboa Rp", "division_id": division.id})
+    cp = ClassPart.create(db_session, {"division_id": division.id, "partition_id": partition.id, "name": "Part"})
+    db_session.commit()
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c3 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts3.id, "is_pinned": True, "division_ids": [division.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Subject Group Course Order Group Before Or After Mandatory"]["hard"]
+    assert python_hard == -1000
+
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, group_course_order="GROUP_BEFORE_OR_AFTER", is_optional=False)]
+    courses = [
+        _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c3.id, 2, duration_minutes=30, subject_id=subject.id, is_full_class=True, all_division_ids=[1]),
+    ]
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 540)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown.get("Subject Group Course Order Group Before Or After Mandatory", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : c3 à une extrémité (900, après c1 ET c2).
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 900)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown_ok.get("Subject Group Course Order Group Before Or After Mandatory", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_subject_group_course_order_group_before_or_after_optional_matches_rust_port(db_session: Session):
+    """Identique à `test_subject_group_course_order_group_before_or_after_mandatory_matches_rust_
+    port` sauf `is_optional=True` et `ONE_SOFT`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    SubjectToSubjectConstraint.create(db_session, {
+        "target_subject_a_id": subject.id, "target_subject_b_id": subject.id,
+        "group_course_order": "GROUP_BEFORE_OR_AFTER", "is_optional": True,
+    })
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+    ts3 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+    division = Division.create(db_session, {"code": f"DIV_GBOA_RP_{ts1.id}", "name": "Div Gboa Rp", "school_id": school.id})
+    partition = Partition.create(db_session, {"code": f"PART_GBOA_RP_{ts1.id}", "name": "Partition Gboa Rp", "division_id": division.id})
+    cp = ClassPart.create(db_session, {"division_id": division.id, "partition_id": partition.id, "name": "Part"})
+    db_session.commit()
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c3 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts3.id, "is_pinned": True, "division_ids": [division.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_soft = result["matches"]["Subject Group Course Order Group Before Or After Optional"]["soft"]
+    assert python_soft == -1
+
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, group_course_order="GROUP_BEFORE_OR_AFTER", is_optional=True)]
+    courses = [
+        _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c3.id, 2, duration_minutes=30, subject_id=subject.id, is_full_class=True, all_division_ids=[1]),
+    ]
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 540)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown.get("Subject Group Course Order Group Before Or After Optional", (0, 0, 0))[:2] == (0, python_soft)
+
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 900)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown_ok.get("Subject Group Course Order Group Before Or After Optional", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_subject_group_course_order_group_before_or_after_fortnight_mandatory_matches_rust_port(db_session: Session):
+    """Même squelette à 7 entités que `test_subject_group_course_order_group_before_or_after_
+    mandatory_matches_rust_port`, mais `GROUP_BEFORE_OR_AFTER_FORTNIGHT` a la condition INVERSÉE :
+    viole quand `c3` est à une EXTRÉMITÉ (900, après `c1` ET `c2`), PAS quand elle est sandwichée."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    SubjectToSubjectConstraint.create(db_session, {
+        "target_subject_a_id": subject.id, "target_subject_b_id": subject.id,
+        "group_course_order": "GROUP_BEFORE_OR_AFTER_FORTNIGHT", "is_optional": False,
+    })
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+    ts3 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 900})
+    division = Division.create(db_session, {"code": f"DIV_GBOAF_RP_{ts1.id}", "name": "Div Gboaf Rp", "school_id": school.id})
+    partition = Partition.create(db_session, {"code": f"PART_GBOAF_RP_{ts1.id}", "name": "Partition Gboaf Rp", "division_id": division.id})
+    cp = ClassPart.create(db_session, {"division_id": division.id, "partition_id": partition.id, "name": "Part"})
+    db_session.commit()
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c3 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts3.id, "is_pinned": True, "division_ids": [division.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Subject Group Course Order Group Before Or After Fortnight Mandatory"]["hard"]
+    assert python_hard == -1000
+
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, group_course_order="GROUP_BEFORE_OR_AFTER_FORTNIGHT", is_optional=False)]
+    courses = [
+        _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c3.id, 2, duration_minutes=30, subject_id=subject.id, is_full_class=True, all_division_ids=[1]),
+    ]
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 900)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown.get("Subject Group Course Order Group Before Or After Fortnight Mandatory", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : c3 sandwichée (540) entre c1 et c2.
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 540)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown_ok.get("Subject Group Course Order Group Before Or After Fortnight Mandatory", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_subject_group_course_order_group_before_or_after_fortnight_optional_matches_rust_port(db_session: Session):
+    """Identique à `test_subject_group_course_order_group_before_or_after_fortnight_mandatory_
+    matches_rust_port` sauf `is_optional=True` et `ONE_SOFT`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    SubjectToSubjectConstraint.create(db_session, {
+        "target_subject_a_id": subject.id, "target_subject_b_id": subject.id,
+        "group_course_order": "GROUP_BEFORE_OR_AFTER_FORTNIGHT", "is_optional": True,
+    })
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+    ts3 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 900})
+    division = Division.create(db_session, {"code": f"DIV_GBOAF_RP_{ts1.id}", "name": "Div Gboaf Rp", "school_id": school.id})
+    partition = Partition.create(db_session, {"code": f"PART_GBOAF_RP_{ts1.id}", "name": "Partition Gboaf Rp", "division_id": division.id})
+    cp = ClassPart.create(db_session, {"division_id": division.id, "partition_id": partition.id, "name": "Part"})
+    db_session.commit()
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True, "class_part_ids": [cp.id]})
+    c3 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts3.id, "is_pinned": True, "division_ids": [division.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_soft = result["matches"]["Subject Group Course Order Group Before Or After Fortnight Optional"]["soft"]
+    assert python_soft == -1
+
+    rc = [_rust_rc(1, "Subject", subject.id, target_subject_b_id=subject.id, group_course_order="GROUP_BEFORE_OR_AFTER_FORTNIGHT", is_optional=True)]
+    courses = [
+        _rust_course(c1.id, 0, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c2.id, 1, duration_minutes=30, subject_id=subject.id, class_part_ids=[1], all_division_ids=[1]),
+        _rust_course(c3.id, 2, duration_minutes=30, subject_id=subject.id, is_full_class=True, all_division_ids=[1]),
+    ]
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 900)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown.get("Subject Group Course Order Group Before Or After Fortnight Optional", (0, 0, 0))[:2] == (0, python_soft)
+
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600), _rust_ts(2, 1, 540)], courses,
+        [], [], [], rc,
+    )
+    assert breakdown_ok.get("Subject Group Course Order Group Before Or After Fortnight Optional", (0, 0, 0))[:2] == (0, 0)
+
+
 def test_subject_default_incompatible_same_day_matches_rust_port(db_session: Session):
     """PAS de variante mandatory/optional : `subject_default_incompatible_same_day` est TOUJOURS
     hard, et son anti-join Python ne consulte AUCUN flag/`is_optional` sur la ligne `SubjectToSubject
