@@ -6,16 +6,12 @@ constraints.py/room_constraints.py.
 """
 import threading
 from typing import Optional
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 from timefold.solver import SolverFactory
 from timefold.solver.config import SolverConfig, SolverConfigOverride, ScoreDirectorFactoryConfig, EnvironmentMode
 
-from backend.app.models.course import Course
-from backend.app.models.classroom import Classroom
 from backend.app.models.course_classroom_requirement import CourseClassroomRequirement
-from backend.app.models.preference import ResourcePreference
-from backend.app.models.classroom_closure import leaf_classroom_ids_under
+from backend.app.solver.classroom_assignment_common import gather_classroom_assignment_data
 from backend.app.solver.engine_protocol import SolverEngine, TerminationPolicy
 from backend.app.solver.timefold_engine._termination import to_timefold_termination_config
 from backend.app.solver.timefold_engine.constraints import PlanningClassroom, PlanningPreference
@@ -48,168 +44,77 @@ def _get_classroom_assignment_solver_factory():
     return _ROOM_SOLVER_FACTORY_CACHE
 
 
-def _effective_timeslot_and_fields(db: Session, course: Course):
-    """
-    Timeslot effectif d'un cours (parent ou enfant, voir plan salles §3.1) : celui du cours
-    lui-même s'il en a un, sinon celui de son parent décalé de parent_timeslot_offset (voir
-    Timeslot.get_offset_timeslot, déjà utilisé par le write-back COURSE_PLACEMENT pour la même
-    raison). Retourne None si aucun timeslot résolu (ni le cours, ni son parent) — la ligne doit
-    alors être exclue du domaine.
-    """
-    from backend.app.models.timeslot import Timeslot
-
-    if course.timeslot_id:
-        return db.get(Timeslot, course.timeslot_id)
-    if course.parent_id:
-        parent = course.parent
-        if parent and parent.timeslot_id:
-            parent_ts = db.get(Timeslot, parent.timeslot_id)
-            if parent_ts:
-                offset_ts_id = parent_ts.get_offset_timeslot(db, course.parent_timeslot_offset)
-                if offset_ts_id:
-                    return db.get(Timeslot, offset_ts_id)
-    return None
-
-
-def _effective_headcount(course: Course) -> Optional[int]:
-    """Somme des effectifs des ressources d'audience du cours (division/groupe) — None si le
-    cours n'a ni l'un ni l'autre (pas de vérification de capacité possible, voir plan §3.3)."""
-    total = 0
-    has_audience = False
-    for d in course.divisions:
-        total += d.student_count or 0
-        has_audience = True
-    for g in course.groups:
-        total += g.student_count or 0
-        has_audience = True
-    return total if has_audience else None
-
-
 def _build_classroom_assignment_problem(
     db: Session, school_id: Optional[int] = None, optimize_target: str = "TEACHER"
 ) -> PlanningRoomTimetable:
     """
-    Construit le problème CLASSROOM_ASSIGNMENT : une PlanningRoomAssignment par unité de besoin
-    (quantity) de chaque CourseClassroomRequirement pointant vers un GROUPE, sur n'importe quel
-    cours (parent ou enfant, §3.1 — la cascade décrémentée de la tâche #4 garantit déjà que la
-    quantité stockée est correcte, aucune distinction de population nécessaire ici).
+    Construit le problème CLASSROOM_ASSIGNMENT. Toute la lecture SQLAlchemy et les règles métier
+    vivent dans `gather_classroom_assignment_data` (classroom_assignment_common.py, zéro import
+    Timefold — plan_migration_multi_solver.md §2.1.a) ; cette fonction ne fait plus qu'une
+    conversion champ à champ, strictement mécanique, des DTOs neutres vers les types Timefold —
+    aucune règle métier nouvelle ici.
 
     optimize_target ("TEACHER" ou "DIVISION") : axe choisi par l'utilisateur dans le wizard
     "Attribuer les salles" pour la continuité de salle (voir room_constraints.py) — reçoit un
     poids ×10 par rapport à l'autre axe.
     """
-    query = select(Course)
-    if school_id is not None:
-        query = query.filter(Course.school_id == school_id)
-    all_courses = db.execute(query).scalars().unique().all()
+    data = gather_classroom_assignment_data(db, school_id, optimize_target)
 
-    assignments = []
-    fixed_bookings = []
-    candidate_classrooms_by_group = {}
-    all_classrooms_seen = {}
+    classrooms_map = {c.id: PlanningClassroom(id=c.id, name=c.name, capacity=c.capacity) for c in data.classrooms}
 
-    for course in all_courses:
-        effective_ts = _effective_timeslot_and_fields(db, course)
-        if effective_ts is None:
-            continue
-
-        week_type_value = course.week_type.value if hasattr(course.week_type, "value") else course.week_type
-        period_mask = 0  # aligné sur la valeur par défaut utilisée côté COURSE_PLACEMENT pour un cours sans période explicite ; voir note ci-dessous.
-        if course.periods:
-            # Reconstruit le même bitmask que _build_course_placement_problem (solver.py) —
-            # dupliqué ici plutôt que partagé : les deux constructions restent indépendantes
-            # (pas de fait partagé entre les deux domaines), cohérent avec la séparation des
-            # deux SolverFactory.
-            from backend.app.models.period import Period
-            db_periods = db.execute(select(Period)).scalars().unique().all()
-            period_to_bit = {p.id: (1 << i) for i, p in enumerate(db_periods)}
-            period_mask = sum(period_to_bit.get(p.id, 0) for p in course.periods)
-
-        teacher_ids = [t.id for t in course.teachers]
-        division_ids = [d.id for d in course.divisions]
-        teacher_preferred_ids = [t.preferred_classroom_id for t in course.teachers if t.preferred_classroom_id is not None]
-        division_preferred_ids = [d.preferred_classroom_id for d in course.divisions if d.preferred_classroom_id is not None]
-        effective_headcount = _effective_headcount(course)
-
-        for req in course.classroom_requirements:
-            if req.quantity <= 0:
-                continue
-            classroom = req.classroom
-            if not classroom.children_classrooms:
-                # Salle-feuille précise : occupation déjà connue, pas une PlanningRoomAssignment
-                # à résoudre — devient un fait PlanningFixedRoomBooking (voir plus bas).
-                continue
-
-            if req.classroom_id not in candidate_classrooms_by_group:
-                leaf_ids = leaf_classroom_ids_under(db, req.classroom_id)
-                candidates = []
-                for leaf_id in leaf_ids:
-                    if leaf_id not in all_classrooms_seen:
-                        leaf_classroom = db.get(Classroom, leaf_id)
-                        all_classrooms_seen[leaf_id] = PlanningClassroom(
-                            id=leaf_classroom.id, name=leaf_classroom.name, capacity=leaf_classroom.capacity
-                        )
-                    candidates.append(all_classrooms_seen[leaf_id])
-                candidate_classrooms_by_group[req.classroom_id] = candidates
-
-            candidate_classrooms = candidate_classrooms_by_group[req.classroom_id]
-
-            for unit_index in range(req.quantity):
-                assignments.append(PlanningRoomAssignment(
-                    id=req.id * 100 + unit_index,
-                    course_id=course.id,
-                    day_of_week=effective_ts.day_of_week,
-                    minutes_from_midnight=effective_ts.minutes_from_midnight,
-                    duration_minutes=course.duration_minutes,
-                    week_type=week_type_value,
-                    period_mask=period_mask,
-                    timeslot_id=effective_ts.id,
-                    teacher_ids=teacher_ids,
-                    division_ids=division_ids,
-                    teacher_preferred_classroom_ids=teacher_preferred_ids,
-                    division_preferred_classroom_ids=division_preferred_ids,
-                    effective_headcount=effective_headcount,
-                    candidate_classrooms=candidate_classrooms,
-                ))
-
-        for req in course.classroom_requirements:
-            classroom = req.classroom
-            if classroom.children_classrooms:
-                continue  # groupe, déjà traité ci-dessus
-            fixed_bookings.append(PlanningFixedRoomBooking(
-                classroom_id=req.classroom_id,
-                day_of_week=effective_ts.day_of_week,
-                minutes_from_midnight=effective_ts.minutes_from_midnight,
-                duration_minutes=course.duration_minutes,
-                week_type=week_type_value,
-                period_mask=period_mask,
-                teacher_ids=teacher_ids,
-                division_ids=division_ids,
-            ))
-            if req.classroom_id not in all_classrooms_seen:
-                all_classrooms_seen[req.classroom_id] = PlanningClassroom(
-                    id=classroom.id, name=classroom.name, capacity=classroom.capacity
-                )
-
-    db_preferences = db.execute(select(ResourcePreference)).scalars().unique().all()
-    preferences_list = [
-        PlanningPreference(
-            id=pref.id,
-            resource_type=pref.resource_type,
-            resource_id=pref.resource_id,
-            timeslot_id=pref.timeslot_id,
-            preference_level=pref.preference_level,
-            week_type=pref.week_type,
-            period_ids=[],
-            period_mask=0,
-        ) for pref in db_preferences
+    assignments = [
+        PlanningRoomAssignment(
+            id=a.id,
+            course_id=a.course_id,
+            day_of_week=a.day_of_week,
+            minutes_from_midnight=a.minutes_from_midnight,
+            duration_minutes=a.duration_minutes,
+            week_type=a.week_type,
+            period_mask=a.period_mask,
+            timeslot_id=a.timeslot_id,
+            teacher_ids=a.teacher_ids,
+            division_ids=a.division_ids,
+            teacher_preferred_classroom_ids=a.teacher_preferred_classroom_ids,
+            division_preferred_classroom_ids=a.division_preferred_classroom_ids,
+            effective_headcount=a.effective_headcount,
+            candidate_classrooms=[classrooms_map[cid] for cid in a.candidate_classroom_ids],
+        )
+        for a in data.assignments
     ]
 
-    optimization_settings = [PlanningRoomOptimizationSettings(optimize_target=optimize_target)]
+    fixed_bookings = [
+        PlanningFixedRoomBooking(
+            classroom_id=b.classroom_id,
+            day_of_week=b.day_of_week,
+            minutes_from_midnight=b.minutes_from_midnight,
+            duration_minutes=b.duration_minutes,
+            week_type=b.week_type,
+            period_mask=b.period_mask,
+            teacher_ids=b.teacher_ids,
+            division_ids=b.division_ids,
+        )
+        for b in data.fixed_bookings
+    ]
+
+    preferences_list = [
+        PlanningPreference(
+            id=p.id,
+            resource_type=p.resource_type,
+            resource_id=p.resource_id,
+            timeslot_id=p.timeslot_id,
+            preference_level=p.preference_level,
+            week_type=p.week_type,
+            period_ids=p.period_ids,
+            period_mask=p.period_mask,
+        )
+        for p in data.preferences
+    ]
+
+    optimization_settings = [PlanningRoomOptimizationSettings(optimize_target=data.optimize_target)]
     assert len(optimization_settings) == 1
 
     return PlanningRoomTimetable(
-        classrooms=list(all_classrooms_seen.values()),
+        classrooms=list(classrooms_map.values()),
         fixed_bookings=fixed_bookings,
         preferences=preferences_list,
         optimization_settings=optimization_settings,
