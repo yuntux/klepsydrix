@@ -976,9 +976,23 @@ crate, aucune limite comme celle des tuples PyO3), donc pas de souci d'arité à
 
 Suite verte (1001 tests, 12 différentiels).
 
-Reste donc, pour COURSE_PLACEMENT : ~47 contraintes réelles (`group_link_conflict`
-suit un motif proche mais à 3 entités, `PlanningClassPartLink` compris, pas encore porté) ; les
-contraintes `teacher_max_*`/`division_max_*`
+**`group_link_conflict` portée** : première contrainte de ce portage à 3 entités avec jointure par
+PRÉDICAT (pas égalité) — nouveau `#[problem_fact]` `ClassPartLink` (miroir de la vraie
+`PlanningClassPartLink`, sans `id` dans l'original, ajouté ici uniquement pour satisfaire
+`#[planning_id]`) et nouveau champ `Course::class_part_ids`. Premier `.join()` (ClassPartLink→
+Course) via une closure brute (`filtering`, deux entités simples — motif déjà établi) ; second
+`.join()` (→second Course) via `equal_on(...).and(filtering_on(...))`, la composition `EqualJoiner::
+and`/`FilteringJoiner::and` du crate — AUCUN test ni exemple du crate téléchargé n'exerce
+`filtering_on` ni cette composition, seule sa doc l'annonce ("la prédicat reçoit la row entière à
+gauche plus l'entité neuve à droite") ; a compilé et fonctionné du premier coup. La clé d'égalité
+réplique EXACTEMENT les sentinelles Python `-1`/`-2` (côté `course1`/`course2` respectivement, en
+`i64`) : un `Option<usize>` simple aurait fait matcher deux cours non placés entre eux
+(`None == None`), ce que Python exclut délibérément avec deux sentinelles différentes — testé
+explicitement (cas "les deux cours non placés").
+
+Suite verte (1002 tests, 13 différentiels).
+
+Reste donc, pour COURSE_PLACEMENT : ~46 contraintes réelles. Les contraintes `teacher_max_*`/`division_max_*`
 groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/
 nurses/shift.rs` — ce qui demandera un nouveau motif ; les contraintes `course_to_course_*`/
 `subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore

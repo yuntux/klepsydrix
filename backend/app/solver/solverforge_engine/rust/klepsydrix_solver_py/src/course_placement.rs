@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use pyo3::prelude::*;
 
-use klepsydrix_solver_core::course_placement::{Course, Preference, Schedule, Timeslot};
+use klepsydrix_solver_core::course_placement::{ClassPartLink, Course, Preference, Schedule, Timeslot};
 use solverforge::analyze;
 
 /// Miroirs PyO3 de `Timeslot`/`Preference`/`Course` (`klepsydrix_solver_core::course_placement`)
@@ -76,6 +76,7 @@ struct PyCourse {
     division_ids: Vec<usize>,
     all_division_ids: Vec<usize>,
     leaf_classroom_ids: Vec<usize>,
+    class_part_ids: Vec<usize>,
     forbid_break_overlap: bool,
     original_timeslot_idx: Option<usize>,
     timeslot_idx: Option<usize>,
@@ -95,9 +96,27 @@ impl From<PyCourse> for Course {
             division_ids: c.division_ids,
             all_division_ids: c.all_division_ids,
             leaf_classroom_ids: c.leaf_classroom_ids,
+            class_part_ids: c.class_part_ids,
             forbid_break_overlap: c.forbid_break_overlap,
             original_timeslot_idx: c.original_timeslot_idx,
             timeslot_idx: c.timeslot_idx,
+        }
+    }
+}
+
+#[derive(FromPyObject)]
+struct PyClassPartLink {
+    id: usize,
+    class_part_a_id: usize,
+    class_part_b_id: usize,
+}
+
+impl From<PyClassPartLink> for ClassPartLink {
+    fn from(l: PyClassPartLink) -> Self {
+        ClassPartLink {
+            id: l.id,
+            class_part_a_id: l.class_part_a_id,
+            class_part_b_id: l.class_part_b_id,
         }
     }
 }
@@ -126,16 +145,18 @@ impl From<PyCourse> for Course {
 /// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
 /// = un ajout nommé, jamais un décalage de position à répercuter partout).
 #[pyfunction]
-#[pyo3(signature = (timeslots, courses, preferences=Vec::new()))]
+#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new()))]
 fn score_course_placement(
     timeslots: Vec<PyTimeslot>,
     courses: Vec<PyCourse>,
     preferences: Vec<PyPreference>,
+    class_part_links: Vec<PyClassPartLink>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
     let preferences = preferences.into_iter().map(Preference::from).collect();
+    let class_part_links = class_part_links.into_iter().map(ClassPartLink::from).collect();
     let courses = courses.into_iter().map(Course::from).collect();
-    let schedule = Schedule { timeslots, preferences, courses, score: None };
+    let schedule = Schedule { timeslots, preferences, class_part_links, courses, score: None };
     let analysis = analyze(&schedule);
     let breakdown = analysis
         .constraints

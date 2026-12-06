@@ -151,7 +151,8 @@ use solverforge::prelude::*;
 use solverforge::stream::joiner::{equal_bi, equal_on};
 use solverforge::stream::relational::{operator::Pair, Leaf};
 
-use crate::course_placement::domain::{Course, Preference, Schedule, Timeslot};
+use solverforge::stream::joiner::filtering_on;
+use crate::course_placement::domain::{ClassPartLink, Course, Preference, Schedule, Timeslot};
 
 /// Miroir de `constraints.py::teacher_conflict` : auto-jointure de paire unique sur `Course`
 /// (`left.id < right.id`, voir `doc/quick_start/schedule.rs::two_shifts_a_day` du crate
@@ -657,6 +658,59 @@ pub fn penalize_unassigned_course() -> impl IncrementalConstraint<Schedule, Hard
         .named("Pénaliser les cours non assignés (Overconstrained Planning)")
 }
 
+/// Miroir de `constraints.py::group_link_conflict` — première contrainte de ce portage à
+/// introduire un `#[problem_fact]` (`ClassPartLink`) joint à `Course` par un prédicat `filtering`
+/// (PAS une égalité), plus un second `Course` joint par ÉGALITÉ sur le créneau ET par un second
+/// prédicat `filtering` combinés (`.and(...)`, voir `EqualJoiner::and`/`FilteringJoiner::and` du
+/// crate `solverforge` — Python compose aussi `Joiners.equal(...)`/`Joiners.filtering(...)`
+/// séparément dans le même `.join()`). La clé d'égalité réplique EXACTEMENT les sentinelles
+/// Python `-1`/`-2` (côté `course1`/`course2` respectivement) : un cours non placé ne doit jamais
+/// matcher par coïncidence un AUTRE cours non placé (`None == None` serait vrai sur un simple
+/// `Option<usize>`, mais le Python utilise délibérément deux sentinelles DIFFÉRENTES pour
+/// l'exclure).
+pub fn group_link_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::class_part_links())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |link: &ClassPartLink, course: &Course| {
+                course.class_part_ids.contains(&link.class_part_a_id)
+                    || course.class_part_ids.contains(&link.class_part_b_id)
+            },
+        ))
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            equal_on(
+                |row: &Pair<Leaf<'_, ClassPartLink>, Leaf<'_, Course>>| {
+                    row.right.entity.timeslot_idx.map(|i| i as i64).unwrap_or(-1)
+                },
+                |course2: &Leaf<'_, Course>| course2.entity.timeslot_idx.map(|i| i as i64).unwrap_or(-2),
+            )
+            .and(filtering_on(
+                // row.left = ClassPartLink (le lien), row.right = course1 (premier Course déjà
+                // joint) — PAS l'inverse : `course1.id < course2.id`, puis le MÊME test que le
+                // premier join mais sur `course2`, reproduisant exactement
+                // `course1.id < course2.id and (link.class_part_a_id in course2.class_part_ids
+                // or link.class_part_b_id in course2.class_part_ids)` de constraints.py.
+                |row: &Pair<Leaf<'_, ClassPartLink>, Leaf<'_, Course>>, course2: &Leaf<'_, Course>| {
+                    row.right.entity.id < course2.entity.id
+                        && (course2.entity.class_part_ids.contains(&row.left.entity.class_part_a_id)
+                            || course2.entity.class_part_ids.contains(&row.left.entity.class_part_b_id))
+                },
+            )),
+        ))
+        .filter(|_link: &ClassPartLink, course1: &Course, course2: &Course| {
+            weeks_overlap(&course1.week_type, &course2.week_type)
+                && periods_overlap(course1.period_mask, course2.period_mask)
+                && hierarchy_overlap(
+                    course1.id as i64, course1.parent_id.map(|p| p as i64),
+                    course2.id as i64, course2.parent_id.map(|p| p as i64),
+                )
+        })
+        .penalize(HardSoftScore::of_hard(1000))
+        .named("Group link conflict")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -675,5 +729,6 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         resource_preference_hard(),
         resource_preference_soft_penalty(),
         resource_preference_soft_reward(),
+        group_link_conflict(),
     )
 }

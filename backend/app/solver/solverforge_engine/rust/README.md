@@ -60,24 +60,26 @@ libère tout sans risque, tout se recompile normalement derrière.
   division_conflict, leaf_classroom_conflict, leaf_classroom_unsuited, course_day_overflow,
   course_break_overlap, stability_penalty, student_group_subject_variety,
   teacher_time_efficiency, division_time_efficiency, resource_preference_hard,
-  resource_preference_soft_penalty, resource_preference_soft_reward}` — 15 contraintes RÉELLES
-  portées, écrites avec le DSL `ConstraintFactory` du vrai crate `solverforge`. `Timeslot` et
-  `Preference` sont deux `#[problem_fact]` séparés (comme les vraies `PlanningTimeslot`/
-  `PlanningPreference` côté Python), résolus depuis `Course` via jointure (`equal_bi` pour le
-  premier `.join()` d'une chaîne, `equal_on`/`Pair` au-delà, voir le docstring de `domain.rs`/
-  `constraints.rs`). Vérifiées par `klepsydrix_solver_py.score_course_placement` (toutes les
-  contraintes actives, score PAR CONTRAINTE) comparé à `calculate_course_heatmap`/
-  `explain_timetable_score` côté Python (`test_*_matches_rust_port` de `test_solver.py`, en
-  réutilisant les fixtures Python déjà existantes quand il y en a une).
+  resource_preference_soft_penalty, resource_preference_soft_reward, group_link_conflict}` — 16
+  contraintes RÉELLES portées, écrites avec le DSL `ConstraintFactory` du vrai crate `solverforge`.
+  `Timeslot`/`Preference`/`ClassPartLink` sont trois `#[problem_fact]` séparés (comme les vraies
+  `PlanningTimeslot`/`PlanningPreference`/`PlanningClassPartLink` côté Python), résolus depuis
+  `Course` via jointure (`equal_bi` pour le premier `.join()` d'une chaîne, `equal_on`/`Pair`
+  au-delà, voir le docstring de `domain.rs`/`constraints.rs`) — `group_link_conflict` introduit en
+  plus une jointure par PRÉDICAT (`filtering`/`filtering_on`, `.and()` avec `equal_on`), motif non
+  exercé par le moindre test du crate téléchargé mais qui a fonctionné du premier coup. Vérifiées
+  par `klepsydrix_solver_py.score_course_placement` (toutes les contraintes actives, score PAR
+  CONTRAINTE) comparé à `calculate_course_heatmap`/`explain_timetable_score` côté Python
+  (`test_*_matches_rust_port` de `test_solver.py`, en réutilisant les fixtures Python déjà
+  existantes quand il y en a une).
   **`score_course_placement` prend désormais des objets à attributs nommés** (`types.
   SimpleNamespace` côté test, `#[derive(FromPyObject)]` par attribut côté Rust), pas des tuples
   positionnels — `Course` a dépassé la limite de 12 éléments d'un tuple PyO3 0.22 (`ConstraintSet`
   côté `solverforge`, lui, accepte jusqu'à 32 éléments — pas de souci d'arité de ce côté).
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
   total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
-  d'une version antérieure de ce fichier était fausse), ~47 restantes. `group_link_conflict` suit
-  un motif proche (pair-join) mais à 3 entités, `PlanningClassPartLink` compris — pas encore
-  porté ; les contraintes `teacher_max_*`/`division_max_*` (groupement par
+  d'une version antérieure de ce fichier était fausse), ~46 restantes. Les contraintes
+  `teacher_max_*`/`division_max_*` (groupement par
   demi-journée) demanderont le motif `IndexedPresence`/`group_by` (voir `tests/readme_examples/
   nurses/shift.rs` du crate) ; les contraintes `course_to_course_*`/`subject_*` dépendent de
   `PlanningCourseToCourseConstraint`/logique chronologique, pas encore abordées.

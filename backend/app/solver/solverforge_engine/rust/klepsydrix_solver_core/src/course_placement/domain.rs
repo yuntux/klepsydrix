@@ -44,6 +44,18 @@ pub struct Timeslot {
     pub afternoon_break_minutes: Option<i64>,
 }
 
+/// Miroir de la vraie `PlanningClassPartLink` côté Python — SANS `id` dans l'original (juste
+/// `class_part_a_id`/`class_part_b_id`), `id` ajouté ici uniquement parce que `#[problem_fact]`
+/// exige un `#[planning_id]` (même situation que `Preference.id` plus bas, non consommé par les
+/// contraintes elles-mêmes).
+#[problem_fact]
+pub struct ClassPartLink {
+    #[planning_id]
+    pub id: usize,
+    pub class_part_a_id: usize,
+    pub class_part_b_id: usize,
+}
+
 #[problem_fact]
 pub struct Preference {
     #[planning_id]
@@ -75,6 +87,7 @@ pub struct Course {
     // constraints.rs), un agrégat distinct côté hiérarchie — à ne jamais confondre.
     pub all_division_ids: Vec<usize>,
     pub leaf_classroom_ids: Vec<usize>,
+    pub class_part_ids: Vec<usize>,
     pub forbid_break_overlap: bool,
     // INDEX dans `Schedule::timeslots` (même convention que `timeslot_idx`/`Preference::
     // timeslot_idx`), PAS le `original_timeslot_id` BDD réel de l'original Python — même
@@ -105,6 +118,9 @@ pub struct Schedule {
 
     #[problem_fact_collection]
     pub preferences: Vec<Preference>,
+
+    #[problem_fact_collection]
+    pub class_part_links: Vec<ClassPartLink>,
 
     #[planning_entity_collection]
     pub courses: Vec<Course>,

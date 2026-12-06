@@ -2352,7 +2352,7 @@ def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440
     )
 
 
-def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), forbid_break_overlap=False, original_timeslot_idx=None):
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), class_part_ids=(), forbid_break_overlap=False, original_timeslot_idx=None):
     """Construit un objet Course pour `klepsydrix_solver_py.score_course_placement` (voir
     `_rust_ts` ci-dessus pour pourquoi un `SimpleNamespace` plutôt qu'un tuple)."""
     return types.SimpleNamespace(
@@ -2360,9 +2360,15 @@ def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_
         period_mask=period_mask, week_type=week_type, teacher_ids=list(teacher_ids),
         non_teaching_staff_ids=list(non_teaching_staff_ids), division_ids=list(division_ids),
         all_division_ids=list(all_division_ids), leaf_classroom_ids=list(leaf_classroom_ids),
-        forbid_break_overlap=forbid_break_overlap, original_timeslot_idx=original_timeslot_idx,
-        timeslot_idx=timeslot_idx,
+        class_part_ids=list(class_part_ids), forbid_break_overlap=forbid_break_overlap,
+        original_timeslot_idx=original_timeslot_idx, timeslot_idx=timeslot_idx,
     )
+
+
+def _rust_link(id, class_part_a_id, class_part_b_id):
+    """Construit un objet ClassPartLink pour `klepsydrix_solver_py.score_course_placement` (voir
+    `_rust_ts` ci-dessus)."""
+    return types.SimpleNamespace(id=id, class_part_a_id=class_part_a_id, class_part_b_id=class_part_b_id)
 
 
 def _rust_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
@@ -2885,6 +2891,81 @@ def test_resource_preference_soft_penalty_and_reward_matches_rust_port(db_sessio
         [_rust_pref(0, "Teacher", teacher_p.id, 0, "Preferred", "W", 0)],
     )
     assert breakdown_no_match.get("Resource preference preferred", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_group_link_conflict_matches_rust_port(db_session: Session):
+    """`group_link_conflict` : deux cours, chacun rattaché à l'une des deux moitiés d'un lien de
+    parties de classe auto-créé (`ClassPartLink`, voir `test_solver_group_link_and_week_
+    alternation` plus haut pour le même mécanisme de création de lien), épinglés sur le MÊME
+    créneau — professeurs différents pour ne pas aussi déclencher `teacher_conflict`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    t1 = Teacher.create(db_session, {"code": "T_GLC1", "first_name": "Prof", "last_name": "Glc1", "school_id": school.id})
+    t2 = Teacher.create(db_session, {"code": "T_GLC2", "first_name": "Prof", "last_name": "Glc2", "school_id": school.id})
+    division = Division.create(db_session, {"code": "DIV_GLC", "name": "Div Glc", "student_count": 25, "color": "#CCCCCC", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+
+    partition1 = Partition.create(db_session, {"code": "PART_GLC1", "name": "Partition Glc1", "division_id": division.id})
+    partition2 = Partition.create(db_session, {"code": "PART_GLC2", "name": "Partition Glc2", "division_id": division.id})
+    cp1 = ClassPart.create(db_session, {"division_id": division.id, "partition_id": partition1.id, "name": "Glc CP1"})
+    cp2 = ClassPart.create(db_session, {"division_id": division.id, "partition_id": partition2.id, "name": "Glc CP2"})
+    link = db_session.query(ClassPartLink).filter_by(class_part_a_id=min(cp1.id, cp2.id), class_part_b_id=max(cp1.id, cp2.id)).first()
+    assert link is not None
+
+    course1 = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [t1.id], "class_part_ids": [cp1.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    course2 = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [t2.id], "class_part_ids": [cp2.id], "timeslot_id": ts1.id, "is_pinned": True,
+    })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Group link conflict"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight)],
+        [
+            _rust_course(course1.id, 0, duration_minutes=30, teacher_ids=[t1.id], class_part_ids=[cp1.id]),
+            _rust_course(course2.id, 0, duration_minutes=30, teacher_ids=[t2.id], class_part_ids=[cp2.id]),
+        ],
+        [],
+        [_rust_link(0, min(cp1.id, cp2.id), max(cp1.id, cp2.id))],
+    )
+    assert breakdown.get("Group link conflict", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : jours différents — plus de conflit (la jointure d'égalité sur le créneau,
+    # sentinelles -1/-2 incluses, ne doit plus matcher).
+    ts2 = Timeslot.create(db_session, {"day_of_week": 2, "minutes_from_midnight": 480})
+    _, _, breakdown_no_conflict = score_course_placement(
+        [_rust_ts(0, ts1.day_of_week, ts1.minutes_from_midnight), _rust_ts(1, ts2.day_of_week, ts2.minutes_from_midnight)],
+        [
+            _rust_course(course1.id, 0, duration_minutes=30, teacher_ids=[t1.id], class_part_ids=[cp1.id]),
+            _rust_course(course2.id, 1, duration_minutes=30, teacher_ids=[t2.id], class_part_ids=[cp2.id]),
+        ],
+        [],
+        [_rust_link(0, min(cp1.id, cp2.id), max(cp1.id, cp2.id))],
+    )
+    assert breakdown_no_conflict.get("Group link conflict", (0, 0, 0))[:2] == (0, 0)
+
+    # Cas négatif : les deux cours non placés — les sentinelles -1/-2 de la jointure d'égalité ne
+    # doivent JAMAIS matcher entre elles (contrairement à None == None sur un simple Option).
+    _, _, breakdown_unplaced = score_course_placement(
+        [],
+        [
+            _rust_course(course1.id, None, duration_minutes=30, teacher_ids=[t1.id], class_part_ids=[cp1.id]),
+            _rust_course(course2.id, None, duration_minutes=30, teacher_ids=[t2.id], class_part_ids=[cp2.id]),
+        ],
+        [],
+        [_rust_link(0, min(cp1.id, cp2.id), max(cp1.id, cp2.id))],
+    )
+    assert breakdown_unplaced.get("Group link conflict", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):
