@@ -135,6 +135,7 @@ struct PyResourceConstraint {
     max_hours_per_day: Option<i64>,
     max_hours_per_am: Option<i64>,
     max_hours_per_pm: Option<i64>,
+    only_one_half_day_per_day: bool,
 }
 
 impl From<PyResourceConstraint> for ResourceConstraint {
@@ -146,6 +147,7 @@ impl From<PyResourceConstraint> for ResourceConstraint {
             max_hours_per_day: rc.max_hours_per_day,
             max_hours_per_am: rc.max_hours_per_am,
             max_hours_per_pm: rc.max_hours_per_pm,
+            only_one_half_day_per_day: rc.only_one_half_day_per_day,
         }
     }
 }

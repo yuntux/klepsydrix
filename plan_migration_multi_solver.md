@@ -1026,6 +1026,20 @@ accepte bien la signature flattened multi-entités (`|teacher, course, ts| ...`,
 fichier) sans casser le typage `Pair<Pair<...>,...>` attendu par le `filtering_on` du join
 suivant. Suite verte (1005 tests, 16 différentiels).
 
+**`teacher_only_one_half_day_per_day` portée** : PREMIÈRE contrainte de ce portage à utiliser
+`ConstraintCollectors.to_set()` côté Python. Le crate `solverforge` n'a pas d'équivalent "set"
+direct — seul `collect_vec` existe (`src/stream/collector/collect_vec.rs` : un sac ordonné par
+insertion, autorisant les doublons) — mais chaque contrainte de cette famille ne consomme le
+"set" Python QUE via `any(...)` ou en re-dérivant un second set (`{ts.day_of_week for ts in
+timeslots_set if ...}`), deux opérations idempotentes aux doublons : `collect_vec` suffit donc
+à reproduire exactement le même résultat, sans écrire/maintenir un collecteur dédié. Piège
+d'arité trouvé en l'écrivant : le mapper de `collect_vec` (comme le `Collector` qu'il implémente)
+prend un SEUL tuple en argument (`|(_teacher, _course, ts, rc)| ...`), contrairement à la closure
+de clé de `group_by` et aux closures de `.filter()`/`.penalize()` qui prennent des arguments
+APLATIS un par entité — les deux styles coexistent dans le même appel à `group_by`. Nouveau champ
+`ResourceConstraint.only_one_half_day_per_day` (déjà présent côté modèle réel). Suite verte
+(1006 tests, 17 différentiels).
+
 Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
 famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
 (groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un

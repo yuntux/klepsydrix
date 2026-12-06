@@ -2371,12 +2371,13 @@ def _rust_link(id, class_part_a_id, class_part_b_id):
     return types.SimpleNamespace(id=id, class_part_a_id=class_part_a_id, class_part_b_id=class_part_b_id)
 
 
-def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_per_am=None, max_hours_per_pm=None):
+def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None, max_hours_per_am=None, max_hours_per_pm=None, only_one_half_day_per_day=False):
     """Construit un objet ResourceConstraint pour `klepsydrix_solver_py.score_course_placement`
     (voir `_rust_ts` ci-dessus)."""
     return types.SimpleNamespace(
         id=id, resource_type=resource_type, resource_id=resource_id,
         max_hours_per_day=max_hours_per_day, max_hours_per_am=max_hours_per_am, max_hours_per_pm=max_hours_per_pm,
+        only_one_half_day_per_day=only_one_half_day_per_day,
     )
 
 
@@ -3118,6 +3119,71 @@ def test_teacher_max_hours_per_pm_matches_rust_port(db_session: Session):
         [_rust_rc(0, "Teacher", teacher.id, max_hours_per_pm=2)],
     )
     assert breakdown_am.get("Teacher max hours per afternoon", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_teacher_only_one_half_day_per_day_matches_rust_port(db_session: Session):
+    """`teacher_only_one_half_day_per_day` : PREMIÈRE contrainte de ce portage à utiliser
+    `ConstraintCollectors.to_set()` côté Python — un professeur avec un cours le matin ET un cours
+    l'après-midi le même jour, `only_one_half_day_per_day=True`, doit être pénalisé."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_OOHD", "first_name": "Prof", "last_name": "Oohd", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "only_one_half_day_per_day": True})
+    db_session.commit()
+
+    ts_am = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts_pm = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 780})
+    course_am = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts_am.id, "is_pinned": True,
+    })
+    course_pm = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts_pm.id, "is_pinned": True,
+    })
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Teacher only one half day per day"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, ts_am.day_of_week, ts_am.minutes_from_midnight), _rust_ts(1, ts_pm.day_of_week, ts_pm.minutes_from_midnight)],
+        [
+            _rust_course(course_am.id, 0, duration_minutes=30, teacher_ids=[teacher.id]),
+            _rust_course(course_pm.id, 1, duration_minutes=30, teacher_ids=[teacher.id]),
+        ],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, only_one_half_day_per_day=True)],
+    )
+    assert breakdown.get("Teacher only one half day per day", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif 1 : les deux cours le même jour mais tous les deux le matin — pas de violation.
+    _, _, breakdown_same_half = score_course_placement(
+        [_rust_ts(0, ts_am.day_of_week, ts_am.minutes_from_midnight), _rust_ts(1, ts_am.day_of_week, ts_am.minutes_from_midnight + 30)],
+        [
+            _rust_course(course_am.id, 0, duration_minutes=30, teacher_ids=[teacher.id]),
+            _rust_course(course_pm.id, 1, duration_minutes=30, teacher_ids=[teacher.id]),
+        ],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, only_one_half_day_per_day=True)],
+    )
+    assert breakdown_same_half.get("Teacher only one half day per day", (0, 0, 0))[:2] == (0, 0)
+
+    # Cas négatif 2 : matin + après-midi mais le flag est désactivé — pas de violation.
+    _, _, breakdown_flag_off = score_course_placement(
+        [_rust_ts(0, ts_am.day_of_week, ts_am.minutes_from_midnight), _rust_ts(1, ts_pm.day_of_week, ts_pm.minutes_from_midnight)],
+        [
+            _rust_course(course_am.id, 0, duration_minutes=30, teacher_ids=[teacher.id]),
+            _rust_course(course_pm.id, 1, duration_minutes=30, teacher_ids=[teacher.id]),
+        ],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, only_one_half_day_per_day=False)],
+    )
+    assert breakdown_flag_off.get("Teacher only one half day per day", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

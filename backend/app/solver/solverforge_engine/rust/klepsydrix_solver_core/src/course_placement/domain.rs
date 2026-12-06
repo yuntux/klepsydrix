@@ -87,6 +87,7 @@ pub struct ResourceConstraint {
     pub max_hours_per_day: Option<i64>,
     pub max_hours_per_am: Option<i64>,
     pub max_hours_per_pm: Option<i64>,
+    pub only_one_half_day_per_day: bool,
 }
 
 #[problem_fact]

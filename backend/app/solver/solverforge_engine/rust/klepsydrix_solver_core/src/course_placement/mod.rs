@@ -17,8 +17,8 @@ solverforge::planning_model! {
         penalize_unassigned_course, periods_overlap, resource_preference_hard,
         resource_preference_soft_penalty, resource_preference_soft_reward, stability_penalty,
         student_group_subject_variety, teacher_conflict, teacher_max_hours_per_am,
-        teacher_max_hours_per_day, teacher_max_hours_per_pm, teacher_time_efficiency,
-        weeks_overlap,
+        teacher_max_hours_per_day, teacher_max_hours_per_pm, teacher_only_one_half_day_per_day,
+        teacher_time_efficiency, weeks_overlap,
     };
     pub use domain::{
         ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,

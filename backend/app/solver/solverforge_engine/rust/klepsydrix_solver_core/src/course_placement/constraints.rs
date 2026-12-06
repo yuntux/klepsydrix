@@ -148,7 +148,7 @@ fn course_overlaps_break_boundary(
 }
 
 use solverforge::prelude::*;
-use solverforge::stream::collector::count;
+use solverforge::stream::collector::{collect_vec, count, CollectedVec};
 use solverforge::stream::joiner::{equal_bi, equal_on, filtering_on};
 use solverforge::stream::relational::{operator::Pair, Leaf};
 
@@ -866,6 +866,72 @@ pub fn teacher_max_hours_per_pm() -> impl IncrementalConstraint<Schedule, HardSo
         .named("Teacher max hours per afternoon")
 }
 
+/// Miroir de `constraints.py::teacher_only_one_half_day_per_day` — PREMIÈRE contrainte de ce
+/// portage à utiliser `ConstraintCollectors.to_set()`. Le crate `solverforge` n'a pas d'équivalent
+/// "set" direct (`src/stream/collector/collect_vec.rs` du crate : seul `collect_vec` existe, un
+/// SAC ordonné par insertion, AUTORISANT les doublons) — mais inutile d'en écrire un : chaque
+/// contrainte de cette famille ne consomme le "set" Python QUE via `any(...)` ou en re-dérivant un
+/// second set Python (`{ts.day_of_week for ts in timeslots_set if ...}`), deux opérations
+/// idempotentes aux doublons. `collect_vec` suffit donc à reproduire exactement le même résultat
+/// qu'un vrai `to_set`, sans avoir à écrire/maintenir un collecteur dédié.
+/// Python : `group_by(teacher.id, course.timeslot.day_of_week, to_set(timeslot)).filter(any(AM)
+/// and any(PM)).join(ResourceConstraint, equal(...)).filter(rc.only_one_half_day_per_day).
+/// penalize(of_hard(1000))`. `JoinedGroupedStream` n'exposant ni `.filter()` ni `.join()` (voir
+/// `teacher_max_hours_per_day` plus haut), `ResourceConstraint` est résolu AVANT le `group_by`
+/// (comme d'habitude) et les deux `.filter()` Python deviennent un seul test dans la fonction de
+/// poids de `.penalize()` — qui renvoie le `Score` final directement.
+/// Piège d'arité rencontré en écrivant ceci : le mapper de `collect_vec` (comme le `Collector`
+/// qu'il implémente, `group_by_quad.rs::Collector<(&A,&B,&C,&D)>`) prend un SEUL tuple en
+/// argument (`|(_teacher, _course, ts, rc)| ...`), contrairement à `group_by`'s propre closure de
+/// clé et à `.filter()`/`.penalize()` qui prennent des arguments APLATIS un par entité — les deux
+/// styles coexistent dans ce même appel.
+pub fn teacher_only_one_half_day_per_day() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, ts: &Timeslot, _rc: &ResourceConstraint| {
+                (teacher.id, ts.day_of_week)
+            },
+            collect_vec(|(_teacher, _course, ts, rc): (&Teacher, &Course, &Timeslot, &ResourceConstraint)| {
+                (ts.minutes_from_midnight < ts.noon_boundary_minutes, rc.only_one_half_day_per_day)
+            }),
+        )
+        .penalize(|_key: &(usize, i64), rows: &CollectedVec<(bool, bool)>| {
+            let only_one_half = rows.iter().next().map(|(_, flag)| *flag).unwrap_or(false);
+            if !only_one_half {
+                return HardSoftScore::of_hard(0);
+            }
+            let has_am = rows.iter().any(|(is_am, _)| *is_am);
+            let has_pm = rows.iter().any(|(is_am, _)| !*is_am);
+            if has_am && has_pm {
+                HardSoftScore::of_hard(1000)
+            } else {
+                HardSoftScore::of_hard(0)
+            }
+        })
+        .named("Teacher only one half day per day")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -888,5 +954,6 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         teacher_max_hours_per_day(),
         teacher_max_hours_per_am(),
         teacher_max_hours_per_pm(),
+        teacher_only_one_half_day_per_day(),
     )
 }
