@@ -14,13 +14,16 @@ from backend.app.solver.timefold_engine.course_placement_adapter import (
     _get_solver_factory,
     _write_back_course_placement,
 )
+from backend.app.solver.solverforge_engine.course_placement_adapter import SOLVERFORGE_COURSE_PLACEMENT
 
 # Registre PROPRE à ce fichier d'entrée — jamais importé depuis solver_orchestration.py ni depuis
 # les autres fichiers d'entrée (optimize_pipeline_solver.py construit le sien séparément) : voir
-# engine_protocol.py, principe d'injection de dépendance.
+# engine_protocol.py, principe d'injection de dépendance. `SOLVER_ENGINE` (solver_orchestration.py)
+# reste une constante figée à "timefold" — ajouter "solverforge" ici ne change AUCUN comportement
+# de production tant qu'elle n'est pas basculée (plan_migration_multi_solver.md §2.1.b).
 _ENGINES = {
     "timefold": TIMEFOLD_COURSE_PLACEMENT,
-    # "solverforge": ... (Phase 2, plan_migration_multi_solver.md)
+    "solverforge": SOLVERFORGE_COURSE_PLACEMENT,
 }
 
 

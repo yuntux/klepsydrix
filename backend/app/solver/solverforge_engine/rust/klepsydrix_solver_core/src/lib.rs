@@ -12,3 +12,35 @@
 
 pub mod classroom_assignment;
 pub mod course_placement;
+
+/// Pré-initialise le pool `rayon` GLOBAL avec une pile nettement plus grande que la pile par
+/// défaut (plan_migration_multi_solver.md §2.1.b) — `SolverManager::submit` (crate `solverforge`)
+/// lance chaque résolution via `rayon::spawn(...)` SANS jamais configurer sa propre pile,
+/// utilisant donc paresseusement le pool global avec les réglages par défaut de `rayon` s'il n'a
+/// pas déjà été construit. **Crash en stack overflow confirmé** (reproduction minimale : un seul
+/// fait `Teacher`, un seul cours non placé sans lien avec lui, un seul créneau — voir `course_
+/// placement::solve_tests::solve_with_a_teacher_fact_and_unrelated_course_does_not_crash_with_a_
+/// larger_rayon_stack`) sous résolution INCRÉMENTALE réelle pour la famille `teacher_max_hours_*`/
+/// `teacher_*_limit` (jointures imbriquées profondes : `Teacher.join(filtrage).join(equal_on).
+/// join(filtrage).group_by`), même en `--release` — `analyze()` (scoring figé, seul exercé par les
+/// 62 tests différentiels jusqu'ici) ne les traverse jamais assez pour dépasser la pile par défaut,
+/// contrairement aux milliers d'itérations incrémentales d'une VRAIE résolution locale-search.
+///
+/// `std::sync::Once` : `rayon::ThreadPoolBuilder::build_global()` ne peut réussir qu'UNE fois par
+/// process (une deuxième tentative renvoie une erreur, inoffensive mais inutile à retenter) —
+/// chaque appelant (le binding PyO3 `solve_course_placement`, les tests Rust autonomes) doit
+/// appeler cette fonction avant le PREMIER `MANAGER.solve(...)`, jamais après : le pool global,
+/// une fois construit (par CETTE fonction ou paresseusement par `rayon::spawn` lui-même), reste
+/// figé pour le reste du process.
+///
+/// 256 Mio, pas seulement les 64 Mio qui suffisent à la reproduction minimale ci-dessus : une
+/// vraie école (bien plus de cours/professeurs/contraintes que ce cas trivial) pourrait exiger une
+/// profondeur de jointure incrémentale encore plus grande — marge délibérée, coût mémoire
+/// négligeable (mémoire VIRTUELLE réservée par thread du pool, jamais commise avant d'être
+/// réellement utilisée).
+pub fn ensure_large_stack_rayon_pool() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rayon::ThreadPoolBuilder::new().stack_size(256 * 1024 * 1024).build_global();
+    });
+}

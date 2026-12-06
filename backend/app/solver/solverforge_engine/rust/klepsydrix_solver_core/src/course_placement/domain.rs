@@ -30,6 +30,7 @@
 //! index restant un détail du futur `build_problem` réel (§2.1.b, pas encore écrit).
 
 use solverforge::prelude::*;
+use solverforge::SolverConfig;
 
 use crate::course_placement::constraints::define_constraints;
 
@@ -207,7 +208,23 @@ pub struct Course {
     pub subject_id: Option<usize>,
     pub duration_minutes: i64,
     pub period_mask: i64,
-    pub week_type: String,
+    // `week_type` est une VRAIE variable de décision côté Python (`PlanningCourse.week_type:
+    // Annotated[Optional[str], PlanningVariable(value_range_provider_refs=['weekTypeRange'])]` —
+    // un cours "Q" (quinzaine) n'a pas de week_type fixe, le solveur DOIT choisir A ou B ; "W" n'a
+    // qu'une seule option légale, `week_type_range = ["W"]`), PAS une donnée fixe — découvert
+    // manquant ici en préparant §2.1.b (run_solve réel) : les 62 tests différentiels ne l'auraient
+    // jamais révélé, chacun fournissant un `week_type` déjà fixé pour son scénario, jamais une
+    // vraie résolution. `#[planning_variable]` scalaire n'existe qu'en index `usize` côté
+    // `solverforge` (jamais une `String` directement, voir `classroom_assignment::RoomAssignment::
+    // classroom_idx` pour le même motif) : `week_type_range` ci-dessous mirrors `PlanningCourse.
+    // week_type_range` (liste PROPRE À CHAQUE COURS, PAS `Schedule::timeslots()` — même "plage de
+    // valeurs propre à l'entité" déjà établie pour `classroom_idx`) ; `week_type_choices` est le
+    // champ `Vec<usize>` que le crate exige littéralement comme `value_range_provider` (juste
+    // `0..week_type_range.len()`, calculé une fois côté binding PyO3) ; `week_type_choice_idx` est
+    // la VRAIE variable. `week_type()` plus bas résout l'index en `&str` pour les ~60 sites de
+    // `constraints.rs` qui le lisaient directement avant ce changement.
+    pub week_type_range: Vec<String>,
+    pub week_type_choices: Vec<usize>,
     pub teacher_ids: Vec<usize>,
     pub non_teaching_staff_ids: Vec<usize>,
     pub division_ids: Vec<usize>,
@@ -237,21 +254,40 @@ pub struct Course {
 
     #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]
     pub timeslot_idx: Option<usize>,
+
+    // SANS `allows_unassigned` (comme l'original Python, qui omet aussi `allows_unassigned` sur
+    // `week_type` — défaut `false`) : contrairement à `timeslot_idx` (Overconstrained Planning, un
+    // cours peut légitimement rester non placé), `week_type` doit TOUJOURS finir résolu — ni
+    // vraiment "non assignable", ni une absence de valeur acceptée en sortie de résolution. `None`
+    // reste une valeur de DÉPART légale (cours "Q" pas encore résolu, voir le commentaire plus
+    // haut), simplement pas un état final toléré.
+    #[planning_variable(value_range_provider = "week_type_choices")]
+    pub week_type_choice_idx: Option<usize>,
 }
 
-// Ni `solver_toml` ni `config` : les deux sont optionnels (voir
-// `golden_solution_expansion_without_solver_toml_starts_from_defaults` dans le crate
-// `solverforge-macros`, qui confirme que `SolverConfig::default()` est utilisé en leur absence) et
-// aucun n'est consommé aujourd'hui — seul `solverforge::analyze()` est appelé pour l'instant (pur
-// calcul de score, zéro notion de terminaison). Un `solver.toml` à `seconds_spent_limit` figé en
-// dur a été ajouté puis retiré ici : erroné, car le budget de résolution n'est PAS une constante
-// de compilation côté Klepsydrix — il est transmis dynamiquement à chaque appel via
-// `engine_protocol.TerminationPolicy` (voir `run_solve(problem, policy, ...)`). Quand §2.1.b
-// câblera le vrai `run_solve` sur `SolverManager`, la traduction `TerminationPolicy` ->
-// `SolverConfig` devra passer par l'attribut `config = "fn_name"` (fonction `fn(&Schedule,
-// SolverConfig) -> SolverConfig`, voir `tests/readme_examples/nurses/schedule.rs` du crate
-// `solverforge`), pas par un fichier TOML statique.
-#[planning_solution(constraints = "define_constraints")]
+impl Course {
+    /// Résout `week_type_choice_idx` en la vraie valeur `&str` ("W"/"A"/"B") — voir le commentaire
+    /// sur `week_type_range`/`week_type_choices` ci-dessus. `"W"` de repli pour un index non
+    /// encore assigné (état transitoire avant que l'heuristique de construction ne s'exécute,
+    /// jamais un état final) plutôt qu'un `panic!` : aucun des ~60 sites de lecture de
+    /// `constraints.rs` n'a besoin de distinguer ce cas, `analyze()`/`score_course_placement`
+    /// (scoring d'un état figé, jamais en cours de résolution) ne le rencontrent d'ailleurs jamais.
+    pub fn week_type(&self) -> &str {
+        self.week_type_choice_idx
+            .and_then(|idx| self.week_type_range.get(idx))
+            .map(String::as_str)
+            .unwrap_or("W")
+    }
+}
+
+// §2.1.b (plan_migration_multi_solver.md) : `run_solve` a besoin d'une vraie résolution, pas
+// seulement de `analyze()` (score pur, utilisé jusqu'ici). `config = "course_placement_solver_
+// config"` ci-dessous est la traduction dynamique de `engine_protocol.TerminationPolicy` ->
+// `SolverConfig` annoncée dans le commentaire précédent de ce fichier (motif du dépôt `solverforge`
+// lui-même, voir `tests/readme_examples/nurses/schedule.rs` : `spent_limit_seconds`/`best_score_
+// feasible`/`unimproved_spent_limit_seconds` vivent directement sur la solution, PAS dans un
+// fichier `solver.toml` figé — le budget de résolution n'est pas une constante de compilation.
+#[planning_solution(constraints = "define_constraints", config = "course_placement_solver_config")]
 pub struct Schedule {
     #[problem_fact_collection]
     pub timeslots: Vec<Timeslot>,
@@ -280,6 +316,38 @@ pub struct Schedule {
     #[planning_entity_collection]
     pub courses: Vec<Course>,
 
+    // Les 3 champs de `engine_protocol.TerminationPolicy` (Python), MÉCANIQUEMENT recopiés sur la
+    // solution par le binding PyO3 (`klepsydrix_solver_py/src/course_placement.rs`) — zéro rapport
+    // avec le domaine métier COURSE_PLACEMENT, juste le véhicule que `solverforge` impose pour
+    // configurer dynamiquement la terminaison (voir `course_placement_solver_config` ci-dessous).
+    // Non consommés par `score_course_placement` (scoring pur, `analyze()` ne regarde jamais
+    // `config`) — `0`/`false`/`None` y suffisent, voir son commentaire dans `course_placement.rs`.
+    pub spent_limit_seconds: u64,
+    pub best_score_feasible: bool,
+    pub unimproved_spent_limit_seconds: Option<u64>,
+
     #[planning_score]
     pub score: Option<HardSoftScore>,
+}
+
+/// Traduit les 3 champs ci-dessus en `TerminationConfig` — attribut `config` de `#[planning_
+/// solution]`, résolu par le crate EXACTEMENT comme `constraints = "define_constraints"`
+/// (`tests/readme_examples/nurses/schedule.rs` : `fn(solution: &Schedule, config: SolverConfig) ->
+/// SolverConfig`, appelé à chaque solve, PAS une seule fois à la compilation). `best_score_feasible`
+/// miroir du booléen Python — PAS un wildcard `"0hard/*soft"` (pas supporté : `impl_score_parse!`
+/// dans `solverforge-core` parse chaque niveau comme un `i64` strict, aucune syntaxe wildcard) :
+/// `i64::MIN` au niveau soft produit le MÊME effet par construction, puisque la comparaison
+/// d'arrêt (`scope_termination.rs::inphase_best_score_limit_reached`, `best >= target`) compare
+/// `HardSoftScore` lexicographiquement (hard d'abord) — `best.hard >= 0` suffit alors à satisfaire
+/// la cible dès que le hard atteint 0, quel que soit le soft (toujours `>= i64::MIN`).
+fn course_placement_solver_config(solution: &Schedule, mut config: SolverConfig) -> SolverConfig {
+    config.termination = Some(solverforge::config::TerminationConfig {
+        seconds_spent_limit: Some(solution.spent_limit_seconds),
+        unimproved_seconds_spent_limit: solution.unimproved_spent_limit_seconds,
+        best_score_limit: solution
+            .best_score_feasible
+            .then(|| format!("0hard/{}soft", i64::MIN)),
+        ..Default::default()
+    });
+    config
 }

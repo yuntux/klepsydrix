@@ -2352,16 +2352,24 @@ def _rust_ts(index, day_of_week, minutes_from_midnight, absolute_end_of_day=1440
     )
 
 
-def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), class_part_ids=(), forbid_break_overlap=False, original_timeslot_idx=None, pedagogic_weight_total=0.0, is_full_class=False):
-    """Construit un objet Course pour `klepsydrix_solver_py.score_course_placement` (voir
-    `_rust_ts` ci-dessus pour pourquoi un `SimpleNamespace` plutôt qu'un tuple).
+def _rust_course(id, timeslot_idx, duration_minutes=60, parent_id=None, subject_id=None, period_mask=0, week_type="W", week_type_range=None, teacher_ids=(), non_teaching_staff_ids=(), division_ids=(), all_division_ids=(), leaf_classroom_ids=(), class_part_ids=(), forbid_break_overlap=False, original_timeslot_idx=None, pedagogic_weight_total=0.0, is_full_class=False):
+    """Construit un objet Course pour `klepsydrix_solver_py.score_course_placement`/
+    `solve_course_placement` (voir `_rust_ts` ci-dessus pour pourquoi un `SimpleNamespace` plutôt
+    qu'un tuple).
     `pedagogic_weight_total` : défaut `0.0` donné ICI (côté Python), PAS côté Rust — `PyCourse`
     (`klepsydrix_solver_py/src/course_placement.rs`) n'a pas d'attribut `default` disponible dans
     cette version de `#[derive(FromPyObject)]` (pyo3 0.22.6), contrairement au défaut Python de
-    `PlanningCourse.pedagogic_weight_total`."""
+    `PlanningCourse.pedagogic_weight_total`.
+    `week_type_range` : défaut `None` ICI -> `[week_type]` (une plage à une seule valeur, rien à
+    choisir) — préserve le comportement de TOUS les appels existants (`week_type` fixe) sans qu'ils
+    aient à être modifiés ; un test qui veut exercer la VRAIE résolution "Q" (`week_type=None`,
+    `week_type_range=["A","B"]`, voir `domain.rs::Course::week_type_range`) le passe explicitement."""
+    if week_type_range is None:
+        week_type_range = [week_type] if week_type is not None else ["W"]
     return types.SimpleNamespace(
         id=id, parent_id=parent_id, subject_id=subject_id, duration_minutes=duration_minutes,
-        period_mask=period_mask, week_type=week_type, teacher_ids=list(teacher_ids),
+        period_mask=period_mask, week_type=week_type, week_type_range=list(week_type_range),
+        teacher_ids=list(teacher_ids),
         non_teaching_staff_ids=list(non_teaching_staff_ids), division_ids=list(division_ids),
         all_division_ids=list(all_division_ids), leaf_classroom_ids=list(leaf_classroom_ids),
         class_part_ids=list(class_part_ids), is_full_class=is_full_class,
@@ -7422,4 +7430,107 @@ def test_solver_state_set_not_solving_resets_full_state():
     assert snapshot["pipeline_step"] == 1
     assert snapshot["pipeline_total_steps"] == 1
     assert SolverState.is_stop_requested("test_slug_reset") is False
+
+
+# =====================================================================================
+# Adaptateur SolverForge COURSE_PLACEMENT (solverforge_engine/course_placement_adapter.py,
+# plan_migration_multi_solver.md §2.1.b) — PREMIER test d'intégration de bout en bout sur données
+# BDD réelles (build_problem -> run_solve -> write_back), pas un test différentiel par contrainte
+# comme les `*_matches_rust_port` plus haut : ceux-là vérifient le SCORE d'un état donné, celui-ci
+# vérifie que l'adaptateur entier (mapping index<->id, conversion DTO neutre, callbacks, écriture
+# en base) fonctionne — le seul moyen de l'exercer, puisque `gather_course_placement_data` lit
+# vraiment la BDD.
+# =====================================================================================
+
+def test_solverforge_course_placement_adapter_resolves_an_unplaced_course(db_session: Session):
+    from backend.app.solver.engine_protocol import TerminationPolicy
+    from backend.app.solver.solverforge_engine.course_placement_adapter import SOLVERFORGE_COURSE_PLACEMENT
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_SFADAPT", "first_name": "Prof", "last_name": "SfAdapt", "school_id": school.id})
+    # DEUX créneaux (480 et 600), pas un seul : `gather_course_placement_data` calcule la fin de
+    # grille d'un jour comme `max(minutes_from_midnight) + STANDARD_TIMESLOT_DURATION` (30 ici,
+    # voir la fixture `db_session`) — avec un SEUL créneau à 480, la fin de grille serait 510, et
+    # ce cours de 60 min (480-540) dépasserait la grille, violant `course_day_overflow` (contrainte
+    # dure) : le solveur laisserait alors CORRECTEMENT le cours non placé (coût ONE_HARD, moindre
+    # que violer le débordement) plutôt que de le placer quand même — pas un bug, un piège de ce
+    # test précis (confirmé en isolant la cause côté Rust avant de corriger ici).
+    Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 600})
+    course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 60, "teacher_ids": [teacher.id],
+    })
+    db_session.commit()
+    assert course.timeslot_id is None
+
+    problem = SOLVERFORGE_COURSE_PLACEMENT.build_problem(db_session, school.id)
+    policy = TerminationPolicy(spent_limit_seconds=10, best_score_feasible=True)
+    events = []
+    solution = SOLVERFORGE_COURSE_PLACEMENT.run_solve(
+        problem, policy,
+        on_progress=lambda hard, soft: events.append(("progress", hard, soft)),
+        on_started=lambda handle: events.append(("started", handle)),
+    )
+    assert events[0][0] == "started"
+    assert any(e[0] == "progress" for e in events)
+
+    SOLVERFORGE_COURSE_PLACEMENT.write_back(db_session, school.id, solution)
+    db_session.commit()
+    db_session.refresh(course)
+    assert course.timeslot_id is not None
+
+
+def test_solverforge_course_placement_adapter_resolves_a_quinzaine_course(db_session: Session):
+    """Pendant du test Rust `solve_resolves_a_quinzaine_course_to_avoid_a_teacher_conflict` —
+    vérifie que l'adaptateur Python transmet bien `week_type_range`/la cascade de `write_back`
+    pour un VRAI cours "Q" lu en base (pas un objet construit à la main côté Rust). Les deux cours
+    (y compris celui déjà en "A") doivent finir sur des `week_type` DIFFÉRENTS — voir le
+    commentaire sur l'assertion finale pour pourquoi ce n'est pas précisément "A" vs "B"."""
+    from backend.app.solver.engine_protocol import TerminationPolicy
+    from backend.app.solver.solverforge_engine.course_placement_adapter import SOLVERFORGE_COURSE_PLACEMENT
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_SFQ", "first_name": "Prof", "last_name": "SfQ", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+
+    # `duration_minutes=30` (PAS 60) : fin de grille = `480 + STANDARD_TIMESLOT_DURATION(30) = 510`
+    # avec `ts1` comme SEUL créneau (voir le commentaire équivalent du test précédent) — un cours de
+    # 60 min y déborderait (`course_day_overflow`), faussant ce test sans rapport avec ce qu'il
+    # vérifie (la résolution de `week_type`, pas la durée).
+    fixed_on_a = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "timeslot_id": ts1.id, "week_type": "A",
+    })
+    # Un cours "Q" ne peut PAS être créé déjà placé (Course.validate_placement_conflicts l'interdit
+    # explicitement) — non placé ici, `ts1` étant le SEUL créneau disponible, le solveur est forcé
+    # de l'y placer aussi, ce qui force le conflit professeur que `week_type` doit résoudre.
+    quinzaine = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "teacher_ids": [teacher.id], "week_type": "Q",
+    })
+    db_session.commit()
+
+    problem = SOLVERFORGE_COURSE_PLACEMENT.build_problem(db_session, school.id)
+    policy = TerminationPolicy(spent_limit_seconds=10, best_score_feasible=True)
+    solution = SOLVERFORGE_COURSE_PLACEMENT.run_solve(
+        problem, policy, on_progress=lambda h, s: None, on_started=lambda handle: None,
+    )
+    SOLVERFORGE_COURSE_PLACEMENT.write_back(db_session, school.id, solution)
+    db_session.commit()
+    db_session.refresh(quinzaine)
+    db_session.refresh(fixed_on_a)
+
+    # PAS une assertion sur qui finit en "A" et qui finit en "B" précisément : `gather_course_
+    # placement_data` donne `week_type_range=["A","B"]` à TOUT cours dont le `week_type` BDD
+    # d'origine n'est pas "W" (voir son commentaire, Phase C) — y COMPRIS `fixed_on_a`, "A" n'étant
+    # que son point de départ, pas une épingle rigide. Le solveur est donc libre de faire basculer
+    # N'IMPORTE LEQUEL des deux pour éviter le conflit professeur (même créneau, même professeur) —
+    # seul l'écart entre les deux compte, pas lequel vaut "A" et lequel vaut "B" (constaté
+    # empiriquement : une première version de ce test, trop stricte sur "quinzaine doit finir en
+    # B", échouait alors que la résolution trouvée était parfaitement valide).
+    assert fixed_on_a.week_type.value != quinzaine.week_type.value
+    assert quinzaine.timeslot_id == ts1.id
+    assert fixed_on_a.timeslot_id == ts1.id
 

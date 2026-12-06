@@ -13,3 +13,13 @@ edition.workspace = true
 # cibles, exactement comme ce crate.
 [dependencies]
 solverforge = "0.32.0"
+
+# Dépendance DIRECTE (pas seulement transitive via `solverforge`) : nécessaire pour pré-initialiser
+# le pool GLOBAL `rayon` avec une pile plus grande AVANT que `SolverManager::submit` (qui appelle
+# `rayon::spawn` sans jamais configurer sa propre pile) ne le fasse paresseusement avec la pile par
+# défaut — crash en stack overflow confirmé (plan_migration_multi_solver.md §2.1.b) sous résolution
+# incrémentale réelle pour la famille `teacher_max_hours_*`/`teacher_*_limit` (jointures imbriquées
+# profondes), même en `--release`. Voir `lib.rs::ensure_large_stack_rayon_pool`. MÊME version que
+# celle tirée transitivement par `solverforge` (`1.12.0`, voir Cargo.lock) — deux pools globaux
+# séparés annuleraient l'effet recherché.
+rayon = "1.12.0"

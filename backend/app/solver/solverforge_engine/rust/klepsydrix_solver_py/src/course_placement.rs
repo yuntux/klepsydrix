@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use klepsydrix_solver_core::course_placement::{
     ClassPartLink, Course, CourseToCourseConstraint, Division, GroupDemand, Preference,
-    ResourceConstraint, Schedule, Teacher, Timeslot,
+    ResourceConstraint, Schedule, Teacher, Timeslot, MANAGER,
 };
-use solverforge::analyze;
+use solverforge::{analyze, SolverEvent};
 
 /// Miroirs PyO3 de `Timeslot`/`Preference`/`Course` (`klepsydrix_solver_core::course_placement`)
 /// — mêmes champs, mêmes noms, mêmes types : `#[derive(FromPyObject)]` les extrait PAR ATTRIBUT
@@ -101,7 +102,14 @@ struct PyCourse {
     subject_id: Option<usize>,
     duration_minutes: i64,
     period_mask: i64,
-    week_type: String,
+    // `week_type` : la valeur de DÉPART (`None` pour un cours "Q" pas encore résolu — voir le
+    // commentaire de `domain.rs::Course::week_type_range`) ; `week_type_range` : la plage légale
+    // (`["W"]` ou `["A","B"]`, miroir de `PlanningCourse.week_type_range` côté Python). Toujours
+    // fournis explicitement par l'appelant Python (test ou futur adaptateur), comme
+    // `pedagogic_weight_total` ci-dessous — aucun défaut implicite possible à cette frontière
+    // PyO3 (voir son commentaire).
+    week_type: Option<String>,
+    week_type_range: Vec<String>,
     teacher_ids: Vec<usize>,
     non_teaching_staff_ids: Vec<usize>,
     division_ids: Vec<usize>,
@@ -124,13 +132,21 @@ struct PyCourse {
 
 impl From<PyCourse> for Course {
     fn from(c: PyCourse) -> Self {
+        // Voir `domain.rs::Course::week_type_range` — `week_type_choices` est le `Vec<usize>` que
+        // le crate exige littéralement pour `value_range_provider` (0..len, jamais autre chose) ;
+        // `week_type_choice_idx` est la position de la valeur de DÉPART dans la plage légale,
+        // `None` si elle n'y figure pas (cours "Q" pas encore résolu, `c.week_type == None`, ou —
+        // ne devrait jamais arriver avec des données réelles — une valeur hors plage).
+        let week_type_choices: Vec<usize> = (0..c.week_type_range.len()).collect();
+        let week_type_choice_idx = c.week_type.as_ref().and_then(|wt| c.week_type_range.iter().position(|r| r == wt));
         Course {
             id: c.id,
             parent_id: c.parent_id,
             subject_id: c.subject_id,
             duration_minutes: c.duration_minutes,
             period_mask: c.period_mask,
-            week_type: c.week_type,
+            week_type_range: c.week_type_range,
+            week_type_choices,
             teacher_ids: c.teacher_ids,
             non_teaching_staff_ids: c.non_teaching_staff_ids,
             division_ids: c.division_ids,
@@ -142,6 +158,7 @@ impl From<PyCourse> for Course {
             original_timeslot_idx: c.original_timeslot_idx,
             timeslot_idx: c.timeslot_idx,
             pedagogic_weight_total_x10: (c.pedagogic_weight_total * 10.0).round() as i64,
+            week_type_choice_idx,
         }
     }
 }
@@ -304,6 +321,44 @@ impl From<PyCourseToCourseConstraint> for CourseToCourseConstraint {
 /// crate téléchargé), et `Course` en a déjà dépassé largement ce nombre. Une struct nommée n'a pas
 /// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
 /// = un ajout nommé, jamais un décalage de position à répercuter partout).
+/// Construit un `Schedule` à partir des mêmes `PyXxx` que `score_course_placement`/
+/// `solve_course_placement` — factorisé ici pour ne pas dupliquer cette conversion champ à champ
+/// (zéro règle métier) entre les deux fonctions, qui ne diffèrent qu'après (scorer vs résoudre).
+#[allow(clippy::too_many_arguments)]
+fn build_schedule(
+    timeslots: Vec<PyTimeslot>,
+    courses: Vec<PyCourse>,
+    preferences: Vec<PyPreference>,
+    class_part_links: Vec<PyClassPartLink>,
+    teacher_ids: Vec<usize>,
+    resource_constraints: Vec<PyResourceConstraint>,
+    divisions: Vec<PyDivision>,
+    course_to_course_constraints: Vec<PyCourseToCourseConstraint>,
+    group_demands: Vec<PyGroupDemand>,
+    spent_limit_seconds: u64,
+    best_score_feasible: bool,
+    unimproved_spent_limit_seconds: Option<u64>,
+) -> Schedule {
+    let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
+    let preferences = preferences.into_iter().map(Preference::from).collect();
+    let class_part_links = class_part_links.into_iter().map(ClassPartLink::from).collect();
+    let teachers = teacher_ids.into_iter().map(|id| Teacher { id }).collect();
+    let resource_constraints = resource_constraints.into_iter().map(ResourceConstraint::from).collect();
+    let divisions = divisions.into_iter().map(Division::from).collect();
+    let course_to_course_constraints = course_to_course_constraints
+        .into_iter()
+        .map(CourseToCourseConstraint::from)
+        .collect();
+    let group_demands = group_demands.into_iter().map(GroupDemand::from).collect();
+    let courses = courses.into_iter().map(Course::from).collect();
+    Schedule {
+        timeslots, preferences, class_part_links, teachers, divisions, resource_constraints,
+        course_to_course_constraints, group_demands, courses,
+        spent_limit_seconds, best_score_feasible, unimproved_spent_limit_seconds,
+        score: None,
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new(), divisions=Vec::new(), course_to_course_constraints=Vec::new(), group_demands=Vec::new()))]
 fn score_course_placement(
@@ -317,23 +372,13 @@ fn score_course_placement(
     course_to_course_constraints: Vec<PyCourseToCourseConstraint>,
     group_demands: Vec<PyGroupDemand>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
-    let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
-    let preferences = preferences.into_iter().map(Preference::from).collect();
-    let class_part_links = class_part_links.into_iter().map(ClassPartLink::from).collect();
-    let teachers = teacher_ids.into_iter().map(|id| Teacher { id }).collect();
-    let resource_constraints = resource_constraints.into_iter().map(ResourceConstraint::from).collect();
-    let divisions = divisions.into_iter().map(Division::from).collect();
-    let course_to_course_constraints = course_to_course_constraints
-        .into_iter()
-        .map(CourseToCourseConstraint::from)
-        .collect();
-    let group_demands = group_demands.into_iter().map(GroupDemand::from).collect();
-    let courses = courses.into_iter().map(Course::from).collect();
-    let schedule = Schedule {
-        timeslots, preferences, class_part_links, teachers, divisions, resource_constraints,
-        course_to_course_constraints, group_demands, courses,
-        score: None,
-    };
+    // `analyze()` (scoring pur, ci-dessous) ne regarde jamais `config` — les 3 derniers paramètres
+    // de `build_schedule` n'existent sur `Schedule` que pour `solve_course_placement` (véhicule de
+    // `course_placement_solver_config`, voir domain.rs) ; des valeurs quelconques suffisent ici.
+    let schedule = build_schedule(
+        timeslots, courses, preferences, class_part_links, teacher_ids, resource_constraints,
+        divisions, course_to_course_constraints, group_demands, 0, false, None,
+    );
     let analysis = analyze(&schedule);
     // `fold`, PAS `.collect()` direct : `subject_default_incompatible_same_day` (constraints.rs)
     // est portée comme DEUX `IncrementalConstraint` Rust distincts partageant le MÊME `.named()`
@@ -350,6 +395,128 @@ fn score_course_placement(
         entry.2 += c.match_count;
     }
     (analysis.score.hard(), analysis.score.soft(), breakdown)
+}
+
+/// Handle annulable remonté à `on_started` (plan_migration_multi_solver.md §2.1.b,
+/// `engine_protocol.SolverEngine.run_solve` : « `on_started(handle)` ... `handle` doit exposer une
+/// méthode `terminate_early()` » — même convention que le `Solver` Timefold remonté tel quel par
+/// `course_placement_adapter.py::_run_solve`). `terminate_early` avale toute erreur de `MANAGER.
+/// cancel` (job déjà terminal, le plus souvent) : côté Timefold, `Solver.terminate_early()` est
+/// déjà un no-op silencieux dans ce cas, pas une raison de lever côté Python.
+#[pyclass]
+struct SolveHandle {
+    job_id: usize,
+}
+
+#[pymethods]
+impl SolveHandle {
+    fn terminate_early(&self) {
+        let _ = MANAGER.cancel(self.job_id);
+    }
+}
+
+/// Résout RÉELLEMENT un `Schedule` COURSE_PLACEMENT (`solverforge::SolverManager`, PREMIÈRE vraie
+/// résolution de tout ce portage — `score_course_placement` ci-dessus ne fait qu'`analyze()`, un
+/// calcul de score ponctuel) — implémentation de `engine_protocol.SolverEngine.run_solve` côté
+/// SolverForge (plan_migration_multi_solver.md §2.1.b).
+///
+/// `on_progress`/`on_started` sont de simples `PyObject` appelables (`None` accepté, pour les
+/// appels directs hors adaptateur — tests, `klepsydrix_solver_core::course_placement::solve_tests`
+/// pour l'équivalent sans PyO3) : `on_started(handle)` est appelé une seule fois, juste après le
+/// démarrage du job et AVANT le blocage (même contrat que `_run_solve` côté Timefold) ;
+/// `on_progress(hard, soft)` à chaque nouvelle meilleure solution (`SolverEvent::BestSolution`).
+///
+/// Retourne `(hard, soft, {course_id: (timeslot_idx, week_type)})` — PAS le `Schedule` entier
+/// réassemblé : les seules données que l'appelant Python n'a pas déjà (il a construit
+/// `timeslots`/`courses` lui-même) sont les DEUX variables de décision que le solveur a choisies
+/// pour chaque cours — `timeslot_idx` (index dans la liste `timeslots` d'origine, même espace que
+/// `PyCourse.timeslot_idx`, `None` si resté non placé) et `week_type` (toujours une vraie valeur,
+/// voir `domain.rs::Course::week_type_choice_idx` — jamais "non assignée" en sortie, contrairement
+/// à `timeslot_idx`).
+///
+/// `py.allow_threads` libère le GIL pendant `blocking_recv()` (le job tourne sur un thread `rayon`
+/// séparé, voir `SolverManager::submit`) — sans ça, tout appel Python concurrent (y compris
+/// `SolverState.stop_solving` qui doit pouvoir appeler `handle.terminate_early()` PENDANT que ce
+/// thread bloque ici) resterait figé derrière le GIL jusqu'à la fin de cette résolution.
+#[pyfunction]
+#[pyo3(signature = (
+    timeslots, courses, spent_limit_seconds, best_score_feasible=false, unimproved_spent_limit_seconds=None,
+    preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(),
+    resource_constraints=Vec::new(), divisions=Vec::new(), course_to_course_constraints=Vec::new(),
+    group_demands=Vec::new(), on_progress=None, on_started=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn solve_course_placement(
+    py: Python<'_>,
+    timeslots: Vec<PyTimeslot>,
+    courses: Vec<PyCourse>,
+    spent_limit_seconds: u64,
+    best_score_feasible: bool,
+    unimproved_spent_limit_seconds: Option<u64>,
+    preferences: Vec<PyPreference>,
+    class_part_links: Vec<PyClassPartLink>,
+    teacher_ids: Vec<usize>,
+    resource_constraints: Vec<PyResourceConstraint>,
+    divisions: Vec<PyDivision>,
+    course_to_course_constraints: Vec<PyCourseToCourseConstraint>,
+    group_demands: Vec<PyGroupDemand>,
+    on_progress: Option<PyObject>,
+    on_started: Option<PyObject>,
+) -> PyResult<(i64, i64, HashMap<usize, (Option<usize>, String)>)> {
+    // Avant TOUT `MANAGER.solve(...)` — voir son commentaire (plan_migration_multi_solver.md
+    // §2.1.b) : crash en stack overflow confirmé sous résolution incrémentale réelle pour la
+    // famille `teacher_max_hours_*`/`teacher_*_limit` avec la pile par défaut du pool `rayon`
+    // global, même en `--release`.
+    klepsydrix_solver_core::ensure_large_stack_rayon_pool();
+
+    let schedule = build_schedule(
+        timeslots, courses, preferences, class_part_links, teacher_ids, resource_constraints,
+        divisions, course_to_course_constraints, group_demands,
+        spent_limit_seconds, best_score_feasible, unimproved_spent_limit_seconds,
+    );
+
+    let (job_id, mut receiver) = MANAGER
+        .solve(schedule)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    if let Some(on_started) = &on_started {
+        on_started.call1(py, (SolveHandle { job_id },))?;
+    }
+
+    let mut last_best: Option<Schedule> = None;
+    let solution = loop {
+        let event = py.allow_threads(|| receiver.blocking_recv());
+        match event {
+            Some(SolverEvent::BestSolution { metadata, solution }) => {
+                if let Some(on_progress) = &on_progress {
+                    let score = metadata.best_score.unwrap_or(solverforge::HardSoftScore::ZERO);
+                    on_progress.call1(py, (score.hard(), score.soft()))?;
+                }
+                last_best = Some(solution);
+            }
+            Some(SolverEvent::Completed { solution, .. }) => break solution,
+            // Annulée/en échec SANS solution portée par l'événement (voir `SolverEvent` du crate) :
+            // on retombe sur la dernière meilleure solution connue — même comportement que Timefold
+            // (`solver.solve()` renvoie toujours la meilleure solution trouvée, même interrompue).
+            Some(SolverEvent::Cancelled { .. }) => {
+                break last_best.ok_or_else(|| PyRuntimeError::new_err(
+                    "résolution annulée avant la moindre solution connue",
+                ))?;
+            }
+            Some(SolverEvent::Failed { error, .. }) => return Err(PyRuntimeError::new_err(error)),
+            Some(_) => continue,
+            None => break last_best.ok_or_else(|| PyRuntimeError::new_err(
+                "le canal d'événements du solveur s'est fermé sans événement terminal",
+            ))?,
+        }
+    };
+    let _ = MANAGER.delete(job_id);
+
+    let assignments = solution.courses.into_iter()
+        .map(|c| (c.id, (c.timeslot_idx, c.week_type().to_string())))
+        .collect();
+    let score = solution.score.unwrap_or(solverforge::HardSoftScore::ZERO);
+    Ok((score.hard(), score.soft(), assignments))
 }
 
 #[pyfunction]
@@ -380,5 +547,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hierarchy_overlap, m)?)?;
     m.add_function(wrap_pyfunction!(courses_overlap_in_time, m)?)?;
     m.add_function(wrap_pyfunction!(score_course_placement, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_course_placement, m)?)?;
+    m.add_class::<SolveHandle>()?;
     Ok(())
 }

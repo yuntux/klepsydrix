@@ -227,7 +227,7 @@ pub fn teacher_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore>
         ))
         .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
             left_ts.day_of_week == right_ts.day_of_week
-                && weeks_overlap(&left.week_type, &right.week_type)
+                && weeks_overlap(left.week_type(), right.week_type())
                 && periods_overlap(left.period_mask, right.period_mask)
                 && hierarchy_overlap(
                     left.id as i64, left.parent_id.map(|p| p as i64),
@@ -273,7 +273,7 @@ pub fn non_teaching_staff_conflict() -> impl IncrementalConstraint<Schedule, Har
         ))
         .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
             left_ts.day_of_week == right_ts.day_of_week
-                && weeks_overlap(&left.week_type, &right.week_type)
+                && weeks_overlap(left.week_type(), right.week_type())
                 && periods_overlap(left.period_mask, right.period_mask)
                 && hierarchy_overlap(
                     left.id as i64, left.parent_id.map(|p| p as i64),
@@ -317,7 +317,7 @@ pub fn division_conflict() -> impl IncrementalConstraint<Schedule, HardSoftScore
         ))
         .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
             left_ts.day_of_week == right_ts.day_of_week
-                && weeks_overlap(&left.week_type, &right.week_type)
+                && weeks_overlap(left.week_type(), right.week_type())
                 && periods_overlap(left.period_mask, right.period_mask)
                 && hierarchy_overlap(
                     left.id as i64, left.parent_id.map(|p| p as i64),
@@ -361,7 +361,7 @@ pub fn leaf_classroom_conflict() -> impl IncrementalConstraint<Schedule, HardSof
         ))
         .filter(|left: &Course, right: &Course, left_ts: &Timeslot, right_ts: &Timeslot| {
             left_ts.day_of_week == right_ts.day_of_week
-                && weeks_overlap(&left.week_type, &right.week_type)
+                && weeks_overlap(left.week_type(), right.week_type())
                 && periods_overlap(left.period_mask, right.period_mask)
                 && hierarchy_overlap(
                     left.id as i64, left.parent_id.map(|p| p as i64),
@@ -399,7 +399,7 @@ pub fn leaf_classroom_unsuited() -> impl IncrementalConstraint<Schedule, HardSof
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
             pref.resource_type == "Classroom"
                 && pref.preference_level == "Unsuited"
-                && weeks_overlap(&course.week_type, &pref.week_type)
+                && weeks_overlap(course.week_type(), &pref.week_type)
                 && periods_overlap(course.period_mask, pref.period_mask)
         })
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
@@ -433,7 +433,7 @@ pub fn resource_preference_hard() -> impl IncrementalConstraint<Schedule, HardSo
         ))
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
             pref.preference_level == "Unsuited"
-                && weeks_overlap(&course.week_type, &pref.week_type)
+                && weeks_overlap(course.week_type(), &pref.week_type)
                 && periods_overlap(course.period_mask, pref.period_mask)
         })
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
@@ -464,7 +464,7 @@ pub fn resource_preference_soft_penalty() -> impl IncrementalConstraint<Schedule
         ))
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
             pref.preference_level == "Undesirable"
-                && weeks_overlap(&course.week_type, &pref.week_type)
+                && weeks_overlap(course.week_type(), &pref.week_type)
                 && periods_overlap(course.period_mask, pref.period_mask)
         })
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
@@ -495,7 +495,7 @@ pub fn resource_preference_soft_reward() -> impl IncrementalConstraint<Schedule,
         ))
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
             pref.preference_level == "Preferred"
-                && weeks_overlap(&course.week_type, &pref.week_type)
+                && weeks_overlap(course.week_type(), &pref.week_type)
                 && periods_overlap(course.period_mask, pref.period_mask)
         })
         .filter(|course: &Course, _ts: &Timeslot, pref: &Preference| {
@@ -732,7 +732,7 @@ pub fn group_link_conflict() -> impl IncrementalConstraint<Schedule, HardSoftSco
             )),
         ))
         .filter(|_link: &ClassPartLink, course1: &Course, course2: &Course| {
-            weeks_overlap(&course1.week_type, &course2.week_type)
+            weeks_overlap(course1.week_type(), course2.week_type())
                 && periods_overlap(course1.period_mask, course2.period_mask)
                 && hierarchy_overlap(
                     course1.id as i64, course1.parent_id.map(|p| p as i64),
@@ -1566,7 +1566,7 @@ fn are_consecutive(c1: &Course, c2: &Course, t1: &Timeslot, t2: &Timeslot) -> bo
     if t1.day_of_week != t2.day_of_week {
         return false;
     }
-    if !weeks_overlap(&c1.week_type, &c2.week_type) {
+    if !weeks_overlap(c1.week_type(), c2.week_type()) {
         return false;
     }
     let m1 = t1.minutes_from_midnight;
@@ -1593,9 +1593,9 @@ fn share_reference_period(
     custom_half_days: Option<i64>,
 ) -> bool {
     if scope == "QUINZAINE" {
-        return c1.week_type == c2.week_type || c1.week_type == "W" || c2.week_type == "W";
+        return c1.week_type() == c2.week_type() || c1.week_type() == "W" || c2.week_type() == "W";
     }
-    if !weeks_overlap(&c1.week_type, &c2.week_type) {
+    if !weeks_overlap(c1.week_type(), c2.week_type()) {
         return false;
     }
     if !periods_overlap(c1.period_mask, c2.period_mask) {
@@ -2035,7 +2035,7 @@ pub fn subject_incompatible_same_half_day_mandatory() -> impl IncrementalConstra
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2084,7 +2084,7 @@ pub fn subject_incompatible_same_half_day_optional() -> impl IncrementalConstrai
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2134,7 +2134,7 @@ pub fn subject_incompatible_same_day_mandatory() -> impl IncrementalConstraint<S
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2183,7 +2183,7 @@ pub fn subject_incompatible_same_day_optional() -> impl IncrementalConstraint<Sc
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2233,7 +2233,7 @@ pub fn subject_incompatible_two_consecutive_days_mandatory() -> impl Incremental
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2282,7 +2282,7 @@ pub fn subject_incompatible_two_consecutive_days_optional() -> impl IncrementalC
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2333,7 +2333,7 @@ pub fn subject_prevent_consecutive_mandatory() -> impl IncrementalConstraint<Sch
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2385,7 +2385,7 @@ pub fn subject_prevent_consecutive_optional() -> impl IncrementalConstraint<Sche
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2440,7 +2440,7 @@ pub fn subject_weekly_order_mandatory() -> impl IncrementalConstraint<Schedule, 
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2492,7 +2492,7 @@ pub fn subject_weekly_order_optional() -> impl IncrementalConstraint<Schedule, H
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type(),
         ))
         .join((
             Schedule::timeslots(),
@@ -2548,7 +2548,7 @@ pub fn subject_max_separation_successive_days_mandatory() -> impl IncrementalCon
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2599,7 +2599,7 @@ pub fn subject_max_separation_successive_days_optional() -> impl IncrementalCons
         .filter(|c: &Course| c.timeslot_idx.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2655,7 +2655,7 @@ pub fn subject_group_course_order_group_before_mandatory() -> impl IncrementalCo
         .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2707,7 +2707,7 @@ pub fn subject_group_course_order_group_before_optional() -> impl IncrementalCon
         .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2761,7 +2761,7 @@ pub fn subject_group_course_order_group_after_mandatory() -> impl IncrementalCon
         .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2813,7 +2813,7 @@ pub fn subject_group_course_order_group_after_optional() -> impl IncrementalCons
         .filter(|c: &Course| c.timeslot_idx.is_some() && !c.class_part_ids.is_empty())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2886,7 +2886,7 @@ pub fn subject_default_incompatible_same_day_base() -> impl IncrementalConstrain
         .filter(|c: &Course| c.timeslot_idx.is_some() && c.subject_id.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -2921,7 +2921,7 @@ pub fn subject_default_incompatible_same_day_override_cancel() -> impl Increment
         .filter(|c: &Course| c.timeslot_idx.is_some() && c.subject_id.is_some())
         .join((
             ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
-            |c1: &Course, c2: &Course| c1.week_type == c2.week_type && c1.subject_id == c2.subject_id,
+            |c1: &Course, c2: &Course| c1.week_type() == c2.week_type() && c1.subject_id == c2.subject_id,
         ))
         .join((
             Schedule::timeslots(),
@@ -3119,7 +3119,7 @@ pub fn classroom_group_capacity() -> impl IncrementalConstraint<Schedule, HardSo
                             && p.entity.preference_level == "Unsuited"
                             && row.left.left.entity.group_leaf_ids.contains(&(p.entity.resource_id as usize))
                             && row.left.right.entity.timeslot_idx == Some(p.entity.timeslot_idx)
-                            && weeks_overlap(&row.left.right.entity.week_type, &p.entity.week_type)
+                            && weeks_overlap(row.left.right.entity.week_type(), &p.entity.week_type)
                             && periods_overlap(row.left.right.entity.period_mask, p.entity.period_mask))
                 },
             ),
@@ -3131,7 +3131,7 @@ pub fn classroom_group_capacity() -> impl IncrementalConstraint<Schedule, HardSo
                 needed_count: d.needed_count,
                 group_leaf_ids: d.group_leaf_ids.clone(),
                 day_of_week: ts.day_of_week,
-                week_type: c.week_type.clone(),
+                week_type: c.week_type().to_string(),
                 period_mask: c.period_mask,
                 minutes_from_midnight: ts.minutes_from_midnight,
                 duration_minutes: c.duration_minutes,

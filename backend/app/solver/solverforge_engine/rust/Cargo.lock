@@ -124,6 +124,7 @@ dependencies = [
 name = "klepsydrix_solver_core"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "solverforge",
 ]
 

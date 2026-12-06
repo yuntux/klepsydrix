@@ -53,3 +53,17 @@ solverforge::planning_model! {
         ResourceConstraint, Schedule, Teacher, Timeslot,
     };
 }
+
+/// Gestionnaire de résolutions retenues (plan_migration_multi_solver.md §2.1.b) — `&'static self`
+/// exigé par `SolverManager::solve` (voir son commentaire : « solve methods take `&'static self` »),
+/// d'où un `static` plutôt qu'une valeur possédée par l'appelant, même motif que l'exemple
+/// "Quick Start" du crate `solverforge` (`static MANAGER: SolverManager<Schedule> = SolverManager::
+/// new();`). Vit dans `klepsydrix_solver_core` (pas `klepsydrix_solver_py`) : `SolverManager` n'a
+/// rien de spécifique à PyO3, et le futur `klepsydrix_solver_wasm` en aura besoin de la même façon
+/// (voir le commentaire du `[dependencies]` de ce crate). 16 jobs concurrents au maximum (`MAX_JOBS`
+/// du crate) — largement suffisant, une seule école résout à la fois côté Klepsydrix (voir
+/// solver_orchestration.py, `_SOLVE_SEMAPHORE`).
+pub static MANAGER: solverforge::SolverManager<Schedule> = solverforge::SolverManager::new();
+
+#[cfg(test)]
+mod solve_tests;

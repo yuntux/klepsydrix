@@ -1374,12 +1374,52 @@ per-entity domain.") et en vérifiant le mécanisme de génération de code exac
 génère un accesseur `&entity.#provider_field` au lieu d'appeler une méthode de `Schedule`). Aucun
 contournement nécessaire, juste le même attribut `value_range_provider` utilisé différemment.
 
-Reste par ailleurs, toujours pas démarré : §2.1.b (les adaptateurs `solverforge_engine/*.py` avec
-un vrai `build_problem`/`run_solve` — `score_course_placement`/`score_classroom_assignment` ne sont
-que des fonctions de scoring ad hoc pour la vérification, pas les adaptateurs réels — le mapping
-id BDD réel -> index interne, mentionné dans `classroom_assignment/domain.rs` pour `Classroom`/
-`FixedRoomBooking`/`Preference`, est un détail de CE futur `build_problem`, pas encore écrit), et
-la vérification de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de
+**§2.1.b exécuté pour COURSE_PLACEMENT : première vraie résolution de toute cette migration**
+(jusqu'ici, uniquement `analyze()` — calcul de score ponctuel). Trois découvertes, toutes faites en
+essayant pour la première fois une résolution réelle (jamais révélées par les 62 tests
+différentiels, qui ne font que scorer un état déjà figé) :
+
+1. **`week_type` manquait comme variable de décision.** `Course::week_type` était un simple
+   `String` figé — pour un cours "Q" (quinzaine), le vrai domaine Python a besoin que le solveur
+   CHOISISSE A ou B (`PlanningCourse.week_type: PlanningVariable`), jamais exercé puisque tous les
+   tests différentiels fournissent un `week_type` déjà fixé pour leur scénario. Corrigé en
+   per-entity value range (`week_type_range: Vec<String>`/`week_type_choices: Vec<usize>`, même
+   motif que `classroom_assignment::RoomAssignment::classroom_idx`) + `week_type_choice_idx:
+   Option<usize>` comme vrai `#[planning_variable]`, avec `Course::week_type() -> &str` résolvant
+   l'index pour les ~60 sites de lecture de `constraints.rs` (réécrits mécaniquement, zéro
+   changement de logique — suite complète toujours verte après, 1059 tests). Vérifié par un test
+   Rust ET un test d'intégration Python dédiés : un cours "Q" partageant professeur et créneau avec
+   un cours fixé en "A" doit basculer vers "B" pour rester faisable.
+2. **Crash en stack overflow, confirmé et corrigé** — `MANAGER.solve(...)` plantait
+   (`Segmentation fault`) sur un cas pourtant trivial (un seul fait `Teacher`, un cours non placé
+   qui ne le référence même pas, un seul créneau), alors que `analyze()` calcule le score correct
+   sur les mêmes données. Cause : `SolverManager::submit` (crate `solverforge`) lance chaque
+   résolution via `rayon::spawn(...)` SANS jamais configurer sa propre pile — la pile par défaut du
+   pool `rayon` global, suffisante pour `analyze()` (un seul passage), ne l'est plus pour les
+   milliers d'itérations incrémentales d'une VRAIE résolution locale-search sur le motif de
+   jointures imbriquées profondes des 10 contraintes `teacher_max_hours_*`/`teacher_*_limit`
+   (`Teacher.join(filtrage).join(equal_on).join(filtrage).group_by`) — confirmé en pré-initialisant
+   ce même pool global avec une pile de 64 Mio (le crash disparaît), corrigé en production avec
+   256 Mio de marge (`klepsydrix_solver_core::ensure_large_stack_rayon_pool`, appelée avant TOUT
+   `MANAGER.solve`, `std::sync::Once` — une seule construction possible par process).
+3. **Fausse piste écartée avant d'être actée** : une bissection mal contrôlée avait d'abord fait
+   croire à un besoin d'unicité GLOBALE des `#[planning_id]` entre types d'entités différents
+   (`Teacher.id` colliderait avec `Course.id`) — revérifié et INFIRMÉ : la cause réelle du crash
+   était uniquement la pile `rayon` (point 2), confusion venue de deux variables changées à la fois
+   entre deux scripts de test. Rien à corriger de ce côté.
+
+`solverforge_engine/course_placement_adapter.py` écrit et câblé dans le registre de
+`course_placement_solver.py` (`"solverforge": SOLVERFORGE_COURSE_PLACEMENT`) — `SOLVER_ENGINE`
+(solver_orchestration.py) reste une constante figée à `"timefold"`, donc AUCUN changement de
+comportement de production. Vérifié par 2 tests d'intégration de bout en bout sur BDD réelle
+(`build_problem` -> `run_solve` -> `write_back`), pas seulement différentiels. `explain`/
+`compute_heatmap` restent `None` côté SolverForge (non implémentés, voir engine_protocol.py —
+optionnels pour cette raison).
+
+Reste : la même étape pour CLASSROOM_ASSIGNMENT (son propre `MANAGER`/vraie résolution, jamais
+câblés — seul COURSE_PLACEMENT a `klepsydrix_solver_core::course_placement::MANAGER` pour
+l'instant ; `ensure_large_stack_rayon_pool` est déjà partagée au niveau du crate, pas à refaire),
+et la vérification de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de
 `tokio`, non testée dans cette session — voir §2.3 point 1).
 
 **Erreur corrigée (budget de résolution figé en dur)** : `Schedule` avait reçu un

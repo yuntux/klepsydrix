@@ -281,9 +281,27 @@ libère tout sans risque, tout se recompile normalement derrière.
   `_cancel_other_assignment` − `_cancel_other_booking` + `_add_back`, chaque terme annulant/
   repénalisant un BOOLÉEN groupé par paire, pas un compte brut. Vérifié par un test couvrant
   explicitement les 4 combinaisons de bloqueurs contre l'oracle Timefold réel.
-- ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code
-  Python qui implémenterait le contrat `SolverEngine` côté SolverForge, avec un vrai `build_problem`
-  branché sur `course_placement_common.gather_course_placement_data`, et un vrai `run_solve` via
-  `SolverManager`) — pas encore écrits ; `score_course_placement`/`score_classroom_assignment` ne
-  sont que des fonctions de scoring ad hoc pour la vérification, pas les futurs `build_problem`/
-  `run_solve` réels.
+- ✅ **`solverforge_engine/course_placement_adapter.py` — PREMIÈRE vraie résolution de toute cette
+  migration** (`SolverManager<Schedule>` statique, `config = "fn"` dynamique plutôt qu'un
+  `solver.toml` figé — voir `domain.rs`). Trois découvertes faites en l'écrivant, jamais révélées
+  par `analyze()`/les 62 tests différentiels (un calcul de score figé, jamais une vraie
+  résolution) :
+  - **`week_type` manquait comme variable de décision** (`Course::week_type` était une simple
+    `String` figée) — ajouté en per-entity value range + `#[planning_variable]` (même motif que
+    `classroom_assignment::RoomAssignment::classroom_idx`), `Course::week_type()` résolvant
+    l'index pour les ~60 sites de lecture existants (réécriture mécanique, zéro régression).
+  - **Crash en stack overflow confirmé et corrigé** : `SolverManager::submit` lance chaque
+    résolution via `rayon::spawn` sans jamais configurer sa propre pile — suffisante pour
+    `analyze()` (un seul passage), plus pour les milliers d'itérations incrémentales d'une VRAIE
+    résolution sur le motif de jointures profondes de `teacher_max_hours_*`/`teacher_*_limit`.
+    Corrigé par `klepsydrix_solver_core::ensure_large_stack_rayon_pool` (pile `rayon` globale à
+    256 Mio, appelée avant tout `MANAGER.solve`).
+  - Fausse piste écartée avant d'être actée (pas une unicité globale requise des `#[planning_id]`
+    entre types — une bissection mal contrôlée l'avait d'abord suggéré, la vraie cause était
+    uniquement la pile `rayon` ci-dessus).
+  Câblé dans `course_placement_solver.py` (`"solverforge": SOLVERFORGE_COURSE_PLACEMENT`) —
+  `SOLVER_ENGINE` reste figée à `"timefold"`, aucun changement de production. Vérifié par 2 tests
+  d'intégration de bout en bout sur BDD réelle (`build_problem` -> `run_solve` -> `write_back`).
+- ⏳ `solverforge_engine/classroom_assignment_adapter.py` — même étape pour CLASSROOM_ASSIGNMENT,
+  pas encore démarrée (son propre `MANAGER`/vraie résolution restent à câbler ; `score_classroom_
+  assignment` n'est encore qu'une fonction de scoring ad hoc pour la vérification).
