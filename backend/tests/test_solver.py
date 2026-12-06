@@ -2409,6 +2409,18 @@ def _rust_pref(id, resource_type, resource_id, timeslot_idx, preference_level, w
     )
 
 
+def _rust_ctc(id, type, course_ids, scope=None, custom_half_days=None, is_optional=True):
+    """Construit un objet CourseToCourseConstraint pour `klepsydrix_solver_py.score_course_placement`
+    (voir `_rust_ts` ci-dessus). Attribut nommé `type` (PAS `kind`) délibérément : `type` est un
+    mot-clé réservé côté Rust (`domain.rs::CourseToCourseConstraint.kind`), mais `#[pyo3(attribute(
+    "type"))]` (`course_placement.rs::PyCourseToCourseConstraint`) lit l'attribut Python par son
+    nom RÉEL (celui de `PlanningCourseToCourseConstraint.type`), pas par le nom du champ Rust."""
+    return types.SimpleNamespace(
+        id=id, type=type, scope=scope, custom_half_days=custom_half_days,
+        course_ids=list(course_ids), is_optional=is_optional,
+    )
+
+
 def test_teacher_conflict_matches_rust_port(db_session: Session):
     """
     Même stratégie de construction que test_calculate_course_heatmap_..._unplaced_entities
@@ -3775,6 +3787,311 @@ def test_division_max_pedagogic_weight_per_pm_matches_rust_port(db_session: Sess
         [_rust_division(division.id, max_pedagogic_weight_per_afternoon=1.0)],
     )
     assert breakdown_am.get("Division max pedagogic weight per afternoon", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_force_same_scope_mandatory_matches_rust_port(db_session: Session):
+    """PREMIÈRE contrainte de la famille `course_to_course_*` (`CourseToCourseConstraint`, pas
+    dérivée des cours comme `teacher_max_*`/`division_max_*`) — scope `SLOT` : `c1`/`c2` sur des
+    créneaux DIFFÉRENTS (`t1.index != t2.index`, voir `share_reference_period` de
+    constraints.rs) violent `FORCE_SAME_SCOPE`. Cas négatif : mêmes créneaux (même `timeslot_idx`
+    des deux côtés, PAS seulement mêmes minutes — `share_reference_period` compare `Timeslot::
+    index`, voir son docstring)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "FORCE_SAME_SCOPE", "scope": "SLOT", "is_optional": False, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Course-to-course force same scope mandatory"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORCE_SAME_SCOPE", [c1.id, c2.id], scope="SLOT", is_optional=False)],
+    )
+    assert breakdown.get("Course-to-course force same scope mandatory", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : même créneau (même index) des deux côtés.
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 0, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORCE_SAME_SCOPE", [c1.id, c2.id], scope="SLOT", is_optional=False)],
+    )
+    assert breakdown_ok.get("Course-to-course force same scope mandatory", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_force_same_scope_optional_matches_rust_port(db_session: Session):
+    """Identique à `test_course_to_course_force_same_scope_mandatory_matches_rust_port` sauf
+    `is_optional=True` et `ONE_SOFT`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "FORCE_SAME_SCOPE", "scope": "SLOT", "is_optional": True, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_soft = result["matches"]["Course-to-course force same scope optional"]["soft"]
+    assert python_soft == -1
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORCE_SAME_SCOPE", [c1.id, c2.id], scope="SLOT", is_optional=True)],
+    )
+    assert breakdown.get("Course-to-course force same scope optional", (0, 0, 0))[:2] == (0, python_soft)
+
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 0, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORCE_SAME_SCOPE", [c1.id, c2.id], scope="SLOT", is_optional=True)],
+    )
+    assert breakdown_ok.get("Course-to-course force same scope optional", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_forbid_same_scope_mandatory_matches_rust_port(db_session: Session):
+    """Scope `DAY` : `c1`/`c2` sur le MÊME jour (créneaux différents, 480/510) violent
+    `FORBID_SAME_SCOPE`. Cas négatif : jours différents."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "FORBID_SAME_SCOPE", "scope": "DAY", "is_optional": False, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Course-to-course forbid same scope mandatory"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_SAME_SCOPE", [c1.id, c2.id], scope="DAY", is_optional=False)],
+    )
+    assert breakdown.get("Course-to-course forbid same scope mandatory", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : jours différents.
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 2, 480)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_SAME_SCOPE", [c1.id, c2.id], scope="DAY", is_optional=False)],
+    )
+    assert breakdown_ok.get("Course-to-course forbid same scope mandatory", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_forbid_same_scope_optional_matches_rust_port(db_session: Session):
+    """Identique à `test_course_to_course_forbid_same_scope_mandatory_matches_rust_port` sauf
+    `is_optional=True` et `ONE_SOFT`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "FORBID_SAME_SCOPE", "scope": "DAY", "is_optional": True, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_soft = result["matches"]["Course-to-course forbid same scope optional"]["soft"]
+    assert python_soft == -1
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_SAME_SCOPE", [c1.id, c2.id], scope="DAY", is_optional=True)],
+    )
+    assert breakdown.get("Course-to-course forbid same scope optional", (0, 0, 0))[:2] == (0, python_soft)
+
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 2, 480)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_SAME_SCOPE", [c1.id, c2.id], scope="DAY", is_optional=True)],
+    )
+    assert breakdown_ok.get("Course-to-course forbid same scope optional", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_order_mandatory_matches_rust_port(db_session: Session):
+    """`ctc.course_ids = [c1.id, c2.id]` (ORDRE voulu : `c1` avant `c2`) — violation quand `c1`
+    n'est PAS chronologiquement avant `c2` dans le placement réel (ici `c1` à 540, `c2` à 480,
+    même jour : `c1` est APRÈS `c2`). Cas négatif : `c1` réellement avant `c2`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "ORDER", "is_optional": False, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Course-to-course order mandatory"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 540), _rust_ts(1, 1, 480)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "ORDER", [c1.id, c2.id], is_optional=False)],
+    )
+    assert breakdown.get("Course-to-course order mandatory", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : c1 réellement avant c2 (480 < 540).
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 540)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "ORDER", [c1.id, c2.id], is_optional=False)],
+    )
+    assert breakdown_ok.get("Course-to-course order mandatory", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_order_optional_matches_rust_port(db_session: Session):
+    """Identique à `test_course_to_course_order_mandatory_matches_rust_port` sauf
+    `is_optional=True` et `ONE_SOFT`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 540})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "ORDER", "is_optional": True, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_soft = result["matches"]["Course-to-course order optional"]["soft"]
+    assert python_soft == -1
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 540), _rust_ts(1, 1, 480)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "ORDER", [c1.id, c2.id], is_optional=True)],
+    )
+    assert breakdown.get("Course-to-course order optional", (0, 0, 0))[:2] == (0, python_soft)
+
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 540)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "ORDER", [c1.id, c2.id], is_optional=True)],
+    )
+    assert breakdown_ok.get("Course-to-course order optional", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_forbid_consecutive_mandatory_matches_rust_port(db_session: Session):
+    """`c1` (480, durée 30) se terminant EXACTEMENT quand `c2` (510) commence — `are_consecutive`
+    (constraints.rs) — viole `FORBID_CONSECUTIVE`. Cas négatif : écart (600) non consécutif."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "FORBID_CONSECUTIVE", "is_optional": False, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Course-to-course forbid consecutive mandatory"]["hard"]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_CONSECUTIVE", [c1.id, c2.id], is_optional=False)],
+    )
+    assert breakdown.get("Course-to-course forbid consecutive mandatory", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : écart de 120 minutes, pas consécutifs.
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_CONSECUTIVE", [c1.id, c2.id], is_optional=False)],
+    )
+    assert breakdown_ok.get("Course-to-course forbid consecutive mandatory", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_course_to_course_forbid_consecutive_optional_matches_rust_port(db_session: Session):
+    """Identique à `test_course_to_course_forbid_consecutive_mandatory_matches_rust_port` sauf
+    `is_optional=True` et `ONE_SOFT`."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    ts2 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 510})
+    c1 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts1.id, "is_pinned": True})
+    c2 = Course.create(db_session, {"subject_id": subject.id, "school_id": school.id, "duration_minutes": 30, "timeslot_id": ts2.id, "is_pinned": True})
+    db_session.commit()
+    ctc = CourseToCourseConstraint.create(db_session, {"type": "FORBID_CONSECUTIVE", "is_optional": True, "course_ids": [c1.id, c2.id]})
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_soft = result["matches"]["Course-to-course forbid consecutive optional"]["soft"]
+    assert python_soft == -1
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_CONSECUTIVE", [c1.id, c2.id], is_optional=True)],
+    )
+    assert breakdown.get("Course-to-course forbid consecutive optional", (0, 0, 0))[:2] == (0, python_soft)
+
+    _, _, breakdown_ok = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 600)],
+        [_rust_course(c1.id, 0, duration_minutes=30), _rust_course(c2.id, 1, duration_minutes=30)],
+        [], [], [], [], [],
+        [_rust_ctc(ctc.id, "FORBID_CONSECUTIVE", [c1.id, c2.id], is_optional=True)],
+    )
+    assert breakdown_ok.get("Course-to-course forbid consecutive optional", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

@@ -126,6 +126,28 @@ pub struct Division {
     pub max_pedagogic_weight_per_afternoon_x10: Option<i64>,
 }
 
+/// Miroir de la vraie `PlanningCourseToCourseConstraint` côté Python — nécessaire pour toute la
+/// famille `course_to_course_*` (`for_each(PlanningCourseToCourseConstraint)`, jamais dérivé des
+/// cours eux-mêmes). `type` est un mot-clé réservé en Rust : renommé `kind` ici, remappé côté
+/// binding PyO3 (`course_placement.rs`, `#[pyo3(attribute("type"))]`) plutôt que porté tel quel.
+#[problem_fact]
+pub struct CourseToCourseConstraint {
+    #[planning_id]
+    pub id: usize,
+    pub kind: String,
+    // `Option`, PAS `String` : la vraie `PlanningCourseToCourseConstraint.scope` côté Python
+    // est `None` pour les types `ORDER`/`FORBID_CONSECUTIVE` (voir `CourseToCourseConstraint.
+    // _apply_business_rules`, backend/app/models/constraint.py — "le périmètre est interdit pour
+    // ce type de contrainte") ; un premier essai en `String` non optionnel a fait planter
+    // `#[derive(FromPyObject)]` côté binding PyO3 (`failed to extract field ... scope`, l'objet
+    // Python passant bien `scope=None`), confirmé par les tests différentiels `order_*`/
+    // `forbid_consecutive_*` avant d'être corrigé ici.
+    pub scope: Option<String>,
+    pub custom_half_days: Option<i64>,
+    pub course_ids: Vec<usize>,
+    pub is_optional: bool,
+}
+
 #[problem_fact]
 pub struct Preference {
     #[planning_id]
@@ -206,6 +228,9 @@ pub struct Schedule {
 
     #[problem_fact_collection]
     pub resource_constraints: Vec<ResourceConstraint>,
+
+    #[problem_fact_collection]
+    pub course_to_course_constraints: Vec<CourseToCourseConstraint>,
 
     #[planning_entity_collection]
     pub courses: Vec<Course>,

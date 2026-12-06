@@ -1103,17 +1103,72 @@ passée à `score_course_placement` (le `for_each(Schedule::divisions())` Rust, 
 lieu de l'exception attendue (repéré par `(0, 0)` au lieu de `(-10000, 0)`), contrairement à
 `Teacher` qui n'a jamais eu besoin d'un tel objet dédié dans les tests existants puisqu'un simple
 `id` suffit. Compilé et vert après ces deux corrections (29/29 différentiels). Suite verte (1018
-tests, 29 différentiels). **32/62 contraintes réelles portées**, ~30 restantes :
-`course_to_course_*`/`subject_*` (logique chronologique, dépend de
-`PlanningCourseToCourseConstraint`, pas encore abordée).
+tests, 29 différentiels). **32/62 contraintes réelles portées** à ce stade.
 
 Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'est appliquée à TOUTE la
 famille `teacher_max_*`/`division_max_*` (12 contraintes au total, maintenant close) — certaines
 plus complexes (groupement par `ConstraintCollectors.to_set()`/`collect_vec`, ou `sum()`, voir
 ci-dessus).
 
-Reste donc, pour COURSE_PLACEMENT : ~39 contraintes réelles (`course_to_course_*`/`subject_*`,
-logique chronologique, pas encore abordées). Reste aussi, toujours pas démarré : tout
+**`course_to_course_*` (8 contraintes : `force_same_scope`/`forbid_same_scope`/`order`/
+`forbid_consecutive`, chacune mandatory+optional) — famille suivante, désormais close, portant le
+total à 40/62.** Nouveau `#[problem_fact] CourseToCourseConstraint` (`for_each(
+PlanningCourseToCourseConstraint)`, jamais dérivé des cours) ; `type` est un mot-clé réservé en
+Rust, renommé `kind` et remappé côté binding PyO3 via `#[pyo3(attribute("type"))]` (seule forme de
+renommage que `#[derive(FromPyObject)]` supporte en pyo3 0.22.6). Portage des helpers partagés
+`_is_not_chronologically_before`/`_are_consecutive`/`_half_day_index`/`_share_reference_period`
+(constraints.rs), réutilisables tels quels par la famille `subject_*` à venir (même logique
+chronologique). **Première utilisation du flux "penta" du crate** (`solverforge-scoring::stream::
+penta_stream`, 5 entités : `CourseToCourseConstraint`/`c1`/`c2`/`t1`/`t2`) — vérifié dans le crate
+téléchargé avant d'écrire le code que `.filter()`/`.penalize()` y acceptent bien une closure à
+arité aplatie à 5 arguments, comme `quad_stream` pour 4 ; les deux `Timeslot` sont résolus par
+deux `equal_on` successifs après les deux `.join()` de filtrage vers `Course` (même motif que
+`teacher_conflict`, juste étendu d'un cran).
+**Découverte d'arité maximale sur `ConstraintSet`** : `impl_constraint_set_for_tuple!` (crate
+`solverforge-scoring`, `api/constraint_set/tuple.rs`) n'est instancié QUE pour des tuples de 1 à
+32 éléments — dépassé pour la première fois en ajoutant ces 8 contraintes au tuple plat de
+`define_constraints` (32 déjà + 8 = 40, `E0277` à la compilation). Fix : un tuple DE DEUX tuples
+plutôt qu'un tuple plat (`ConstraintSet` est aussi implémenté pour toute paire `(A, B)` où `A`/`B`
+l'implémentent chacun) — chaque groupe interne reste sous la limite de 32 ; ce motif (grouper par
+paquets de ≤32) devra se répéter pour les familles futures plutôt que de re-aplatir.
+**Bug auto-détecté par les tests différentiels** (pas dans un helper partagé, dans le binding PyO3
+lui-même) : `CourseToCourseConstraint.scope` avait été déclaré `String` non optionnel — or la vraie
+colonne BDD (`backend/app/models/constraint.py`) est `None` pour les types `ORDER`/
+`FORBID_CONSECUTIVE` (le scope n'a de sens que pour `FORCE_SAME_SCOPE`/`FORBID_SAME_SCOPE`, voir
+`CourseToCourseConstraint._apply_business_rules` : "le périmètre est interdit pour ce type"). Un
+objet Python passant légitimement `scope=None` faisait donc planter `#[derive(FromPyObject)]`
+(`failed to extract field ... scope`) sur les 4 tests `order_*`/`forbid_consecutive_*` — corrigé en
+`Option<String>` (`domain.rs`/`course_placement.rs`), avec `ctc.scope.as_deref().unwrap_or("")`
+au point d'appel de `share_reference_period` (jamais atteint par ces deux types, `unwrap_or("")`
+ne sert qu'à satisfaire le typage).
+**Deux découvertes d'outillage de build, sans rapport avec le code Rust lui-même** : (1)
+`maturin develop 2>&1 | tail -60` (convention utilisée partout dans ce portage jusqu'ici) masque
+le VRAI code de sortie de `maturin`/`cargo` — le code de sortie observé par le script appelant est
+celui de `tail` (toujours 0), pas celui de la commande en amont du pipe ; un échec de link peut
+donc passer pour un succès silencieux, EN PLUS du piège déjà documenté (plus haut, README.md)
+du `pip`/`OSError: No space left on device` qui restaure l'ancien `.so` sans code de sortie
+non-nul. Fix adopté ici : rediriger vers un fichier de log (`> log 2>&1`) et vérifier `$?`
+explicitement, plutôt que piper vers `tail`. (2) **La compilation `dev` (debuginfo complet) de ce
+workspace à 3 crates + `solverforge` (~85 crates liés statiquement dans le `.so` final) peut
+dépasser 19 Go d'espace disque scratch au moment du LINK final**, même en repartant d'un `cargo
+clean` propre (19G libres avant, échec `ld.bfd: final link failed: No space left on device`
+pendant le link, confirmé authentique une fois le vrai code de sortie récupéré via le fix (1)
+ci-dessus) — plus sévère que le seuil d'alerte déjà documenté (85-94% observé lors des familles
+précédentes). Fix adopté : `CARGO_PROFILE_DEV_DEBUG=0` en variable d'environnement au moment de
+`maturin develop` (retire les symboles de debug du `.so` final sans toucher à `Cargo.toml`) — à
+réutiliser pour TOUTE commande `maturin develop` future de ce portage, pas seulement en cas
+d'échec, pour éviter que ce risque ne se reproduise à chaque famille.
+Suite verte à l'exception d'un flake pré-existant et sans rapport (`test_course_to_course_
+constraints`, un VRAI solve Timefold/JPype avec `SOLVER_TIME_LIMIT_SECONDS=5`, "terminated early
+with step count" — jamais touché par ce portage, aucun appel à `klepsydrix_solver_py`). **40/62
+contraintes réelles portées**, ~22 restantes : `subject_*` (même logique chronologique, mêmes
+helpers déjà portés ci-dessus, dépend de `SubjectToSubjectConstraint`, PAS `ResourceConstraint`
+contrairement à ce qu'une lecture rapide de `constraints.py` pourrait suggérer — `resource_type
+="Subject"` sur `PlanningResourceConstraint` est en réalité alimenté depuis cette table séparée par
+l'adaptateur, pas encore vérifié en détail).
+
+Reste donc, pour COURSE_PLACEMENT : ~22 contraintes réelles (`subject_*`, logique chronologique,
+pas encore abordées — mêmes helpers déjà portés). Reste aussi, toujours pas démarré : tout
 `classroom_assignment/` (dépend de COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs
 `solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_course_placement` n'est
 qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification

@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 
 use klepsydrix_solver_core::course_placement::{
-    ClassPartLink, Course, Division, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
+    ClassPartLink, Course, CourseToCourseConstraint, Division, Preference, ResourceConstraint,
+    Schedule, Teacher, Timeslot,
 };
 use solverforge::analyze;
 
@@ -200,6 +201,36 @@ impl From<PyDivision> for Division {
     }
 }
 
+/// Miroir PyO3 de la vraie `PlanningCourseToCourseConstraint` — `type` est un mot-clé réservé en
+/// Rust : le champ Python `type` est remappé vers le champ Rust `kind` via `#[pyo3(attribute(
+/// "type"))]` (seule forme d'attribut supportée par `#[derive(FromPyObject)]` en pyo3 0.22.6,
+/// voir `frompyobject.rs` du crate téléchargé — pas de renommage implicite sans elle).
+#[derive(FromPyObject)]
+struct PyCourseToCourseConstraint {
+    id: usize,
+    #[pyo3(attribute("type"))]
+    kind: String,
+    // `Option`, pas `String` — voir le commentaire de `CourseToCourseConstraint::scope` dans
+    // `domain.rs` (None pour ORDER/FORBID_CONSECUTIVE).
+    scope: Option<String>,
+    custom_half_days: Option<i64>,
+    course_ids: Vec<usize>,
+    is_optional: bool,
+}
+
+impl From<PyCourseToCourseConstraint> for CourseToCourseConstraint {
+    fn from(c: PyCourseToCourseConstraint) -> Self {
+        CourseToCourseConstraint {
+            id: c.id,
+            kind: c.kind,
+            scope: c.scope,
+            custom_half_days: c.custom_half_days,
+            course_ids: c.course_ids,
+            is_optional: c.is_optional,
+        }
+    }
+}
+
 /// Score un `Schedule` (toutes les contraintes réelles portées à date, voir
 /// `klepsydrix_solver_core::course_placement::define_constraints`) à partir de tuples scalaires
 /// `Timeslot`/`Course` — PAS encore le vrai `build_problem` (celui-ci viendra une fois
@@ -224,7 +255,7 @@ impl From<PyDivision> for Division {
 /// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
 /// = un ajout nommé, jamais un décalage de position à répercuter partout).
 #[pyfunction]
-#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new(), divisions=Vec::new()))]
+#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new(), divisions=Vec::new(), course_to_course_constraints=Vec::new()))]
 fn score_course_placement(
     timeslots: Vec<PyTimeslot>,
     courses: Vec<PyCourse>,
@@ -233,6 +264,7 @@ fn score_course_placement(
     teacher_ids: Vec<usize>,
     resource_constraints: Vec<PyResourceConstraint>,
     divisions: Vec<PyDivision>,
+    course_to_course_constraints: Vec<PyCourseToCourseConstraint>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
     let preferences = preferences.into_iter().map(Preference::from).collect();
@@ -240,9 +272,14 @@ fn score_course_placement(
     let teachers = teacher_ids.into_iter().map(|id| Teacher { id }).collect();
     let resource_constraints = resource_constraints.into_iter().map(ResourceConstraint::from).collect();
     let divisions = divisions.into_iter().map(Division::from).collect();
+    let course_to_course_constraints = course_to_course_constraints
+        .into_iter()
+        .map(CourseToCourseConstraint::from)
+        .collect();
     let courses = courses.into_iter().map(Course::from).collect();
     let schedule = Schedule {
-        timeslots, preferences, class_part_links, teachers, divisions, resource_constraints, courses,
+        timeslots, preferences, class_part_links, teachers, divisions, resource_constraints,
+        course_to_course_constraints, courses,
         score: None,
     };
     let analysis = analyze(&schedule);

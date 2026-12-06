@@ -11,7 +11,11 @@ solverforge::planning_model! {
     mod domain;
 
     pub use constraints::{
-        course_break_overlap, course_day_overflow, courses_overlap_in_time, division_conflict,
+        course_break_overlap, course_day_overflow, course_to_course_forbid_consecutive_mandatory,
+        course_to_course_forbid_consecutive_optional, course_to_course_forbid_same_scope_mandatory,
+        course_to_course_forbid_same_scope_optional, course_to_course_force_same_scope_mandatory,
+        course_to_course_force_same_scope_optional, course_to_course_order_mandatory,
+        course_to_course_order_optional, courses_overlap_in_time, division_conflict,
         division_max_hours_per_am, division_max_hours_per_day, division_max_hours_per_pm,
         division_max_pedagogic_weight_per_am, division_max_pedagogic_weight_per_day,
         division_max_pedagogic_weight_per_pm, division_time_efficiency, group_link_conflict,
@@ -26,7 +30,7 @@ solverforge::planning_model! {
         weeks_overlap,
     };
     pub use domain::{
-        ClassPartLink, Course, Division, Preference, ResourceConstraint, Schedule, Teacher,
-        Timeslot,
+        ClassPartLink, Course, CourseToCourseConstraint, Division, Preference, ResourceConstraint,
+        Schedule, Teacher, Timeslot,
     };
 }
