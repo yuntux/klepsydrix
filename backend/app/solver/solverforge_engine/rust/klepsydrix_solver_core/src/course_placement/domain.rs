@@ -96,6 +96,8 @@ pub struct ResourceConstraint {
     pub late_start_days_per_week: Option<i64>,
     pub early_end_time: Option<String>,
     pub early_end_days_per_week: Option<i64>,
+    pub max_presence_days_per_week: Option<i64>,
+    pub min_free_days_per_week: Option<i64>,
 }
 
 #[problem_fact]

@@ -1061,6 +1061,104 @@ pub fn teacher_early_end_limit() -> impl IncrementalConstraint<Schedule, HardSof
         .named("Teacher early end limit")
 }
 
+/// Miroir de `constraints.py::teacher_max_presence_days` — même squelette `to_set`/`teacher.id`
+/// seul que `teacher_late_start_limit`, sans seuil horaire : compte simplement les jours DISTINCTS
+/// avec au moins un cours (`len({ts.day_of_week for ts in timeslots_set})`).
+pub fn teacher_max_presence_days() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, _ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, rc.max_presence_days_per_week)
+            },
+            collect_vec(|(_teacher, _course, ts, _rc): (&Teacher, &Course, &Timeslot, &ResourceConstraint)| {
+                ts.day_of_week
+            }),
+        )
+        .penalize(|key: &(usize, Option<i64>), rows: &CollectedVec<i64>| {
+            let Some(max_days) = key.1 else {
+                return HardSoftScore::of_hard(0);
+            };
+            let days: std::collections::HashSet<i64> = rows.iter().copied().collect();
+            let excess = days.len() as i64 - max_days;
+            if excess > 0 {
+                HardSoftScore::of_hard(excess * 10 * 1000)
+            } else {
+                HardSoftScore::of_hard(0)
+            }
+        })
+        .named("Teacher max presence days per week")
+}
+
+/// Miroir de `constraints.py::teacher_min_free_days` — même squelette que
+/// `teacher_max_presence_days`, seuil `5 - rc.min_free_days_per_week` (jours de présence max
+/// AUTORISÉS) plutôt que `rc.max_presence_days_per_week` directement.
+pub fn teacher_min_free_days() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, _ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, rc.min_free_days_per_week)
+            },
+            collect_vec(|(_teacher, _course, ts, _rc): (&Teacher, &Course, &Timeslot, &ResourceConstraint)| {
+                ts.day_of_week
+            }),
+        )
+        .penalize(|key: &(usize, Option<i64>), rows: &CollectedVec<i64>| {
+            let Some(min_free) = key.1 else {
+                return HardSoftScore::of_hard(0);
+            };
+            let days: std::collections::HashSet<i64> = rows.iter().copied().collect();
+            let excess = days.len() as i64 - (5 - min_free);
+            if excess > 0 {
+                HardSoftScore::of_hard(excess * 10 * 1000)
+            } else {
+                HardSoftScore::of_hard(0)
+            }
+        })
+        .named("Teacher min free days per week")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -1086,5 +1184,7 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         teacher_only_one_half_day_per_day(),
         teacher_late_start_limit(),
         teacher_early_end_limit(),
+        teacher_max_presence_days(),
+        teacher_min_free_days(),
     )
 }

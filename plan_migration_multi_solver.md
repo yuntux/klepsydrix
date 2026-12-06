@@ -1054,6 +1054,14 @@ même divergence déjà acceptée (correcte tant qu'un professeur n'a qu'une seu
 `ResourceConstraint` "Teacher" active). Compilé du premier coup, 19/19 différentiels verts dès le
 premier essai. Suite verte (1008 tests, 19 différentiels).
 
+**`teacher_max_presence_days`/`teacher_min_free_days` portées** : même squelette `to_set`/
+`teacher.id` seul que `teacher_late_start_limit`, sans seuil horaire — comptent simplement les
+jours DISTINCTS avec au moins un cours. `teacher_min_free_days` utilise le seuil `5 -
+min_free_days_per_week` (jours de présence max autorisés), symétrique de la logique déjà vue
+côté `teacher_min_free_days`/`teacher_late_start_limit`. Nouveaux champs `ResourceConstraint.
+max_presence_days_per_week`/`min_free_days_per_week`. Compilé et vert du premier coup (21/21
+différentiels). Suite verte (1010 tests, 21 différentiels).
+
 Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
 famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
 (groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un

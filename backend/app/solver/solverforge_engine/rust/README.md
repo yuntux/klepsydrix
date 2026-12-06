@@ -62,8 +62,9 @@ libère tout sans risque, tout se recompile normalement derrière.
   teacher_time_efficiency, division_time_efficiency, resource_preference_hard,
   resource_preference_soft_penalty, resource_preference_soft_reward, group_link_conflict,
   teacher_max_hours_per_day, teacher_max_hours_per_am, teacher_max_hours_per_pm,
-  teacher_only_one_half_day_per_day, teacher_late_start_limit, teacher_early_end_limit}` — 22
-  contraintes RÉELLES portées, écrites avec le DSL `ConstraintFactory` du vrai crate `solverforge`.
+  teacher_only_one_half_day_per_day, teacher_late_start_limit, teacher_early_end_limit,
+  teacher_max_presence_days, teacher_min_free_days}` — 24 contraintes RÉELLES portées, écrites
+  avec le DSL `ConstraintFactory` du vrai crate `solverforge`.
   `Timeslot`/`Preference`/`ClassPartLink`/`Teacher`/`ResourceConstraint` sont des `#[problem_fact]`
   séparés (comme les vraies `PlanningTimeslot`/`PlanningPreference`/`PlanningClassPartLink`/
   `PlanningTeacher`/`PlanningResourceConstraint` côté Python), résolus depuis `Course` via
@@ -103,13 +104,15 @@ libère tout sans risque, tout se recompile normalement derrière.
   Nouveaux champs `ResourceConstraint.late_start_time/early_end_time` (`String` "HH:MM", miroir
   exact du champ réel, converti via un nouveau helper Rust privé `time_to_minutes`, jamais exposé
   via PyO3). Compilé du premier coup, 19/19 différentiels verts dès le premier essai.
+  **`teacher_max_presence_days`/`teacher_min_free_days`** : même squelette, sans seuil horaire —
+  comptent les jours DISTINCTS avec au moins un cours. Compilé et vert du premier coup.
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
   total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié — l'estimation "~34"
-  d'une version antérieure de ce fichier était fausse), ~40 restantes. Le reste de la famille
-  `teacher_max_*`/`division_max_*` basée sur `to_set`/`teacher.id` seul (`teacher_max_presence_
-  days`, `teacher_min_free_days`, `teacher_max_worked_am/pm`) puis l'équivalent côté
-  `division_max_*` ; les contraintes `course_to_course_*`/`subject_*` dépendent de
-  `PlanningCourseToCourseConstraint`/logique chronologique, pas encore abordées.
+  d'une version antérieure de ce fichier était fausse), ~38 restantes. Le reste de la famille
+  `teacher_max_*`/`division_max_*` basée sur `to_set`/`teacher.id` seul (`teacher_max_worked_
+  am/pm`) puis l'équivalent côté `division_max_*` ; les contraintes `course_to_course_*`/
+  `subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore
+  abordées.
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code
