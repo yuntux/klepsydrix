@@ -258,11 +258,24 @@ libère tout sans risque, tout se recompile normalement derrière.
   dossiers) : nulle part ailleurs que `uni_stream/base.rs`.
 - ✅ **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle
   Timefold.**
-- ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
-  maintenant que COURSE_PLACEMENT est intégralement validé en Rust (plus aucune dépendance
-  manquante).
+- 🔶 **CLASSROOM_ASSIGNMENT (`room_constraints.py`, 13 contraintes) : premier lot de 9/13 porté et
+  vérifié** — `unassigned_room_assignment_penalty`, `room_conflict_between_assignments` (SANS
+  `hierarchy_overlap`, délibérément — deux enfants d'un même cours composé DOIVENT être en conflit
+  normal ici), `room_conflict_with_fixed_booking`, `room_capacity_hard`, `room_preference_hard`/
+  `_soft_penalty`/`_soft_reward`, `teacher_preferred_classroom_reward`/`division_preferred_
+  classroom_reward`. Restent les 4 `teacher/division_room_continuity_*` (nécessitent un portage de
+  `_count_room_continuity_breaks`, plus le contournement `if_not_exists` déjà établi côté
+  `subject_default_incompatible_same_day`, probablement doublé). Oracle vérifié via `SolutionManager
+  .explain` sur un `PlanningRoomTimetable` construit en mémoire (pas de `calculate_*_heatmap` pour
+  ce domaine, voir `classroom_assignment_adapter.py`), pas `calculate_course_heatmap`.
+  **Nouveauté de domaine** : `RoomAssignment.classroom_idx` est la première `#[planning_variable]`
+  de ce portage à plage de valeurs PROPRE À L'ENTITÉ (`candidate_classroom_idxs: Vec<usize>`, champ
+  sur l'entité elle-même) — confirmé nativement supporté en lisant `docs/modeling.md` du crate
+  ("Scalar variables") et le mécanisme de génération exact dans `solverforge-macros-0.32.0/src/
+  planning_entity/scalar_variable.rs` (`provider_is_entity_field`).
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code
   Python qui implémenterait le contrat `SolverEngine` côté SolverForge, avec un vrai `build_problem`
   branché sur `course_placement_common.gather_course_placement_data`, et un vrai `run_solve` via
-  `SolverManager`) — pas encore écrits ; `score_course_placement` n'est qu'une fonction de scoring
-  ad hoc pour la vérification, pas le futur `build_problem`/`run_solve` réels.
+  `SolverManager`) — pas encore écrits ; `score_course_placement`/`score_classroom_assignment` ne
+  sont que des fonctions de scoring ad hoc pour la vérification, pas les futurs `build_problem`/
+  `run_solve` réels.

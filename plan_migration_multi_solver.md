@@ -1325,12 +1325,39 @@ une extension manquée.**
   nécessaire (la paire `_base`/`_override_cancel`), pas une limite manquée.
 
 **COURSE_PLACEMENT : 62/62 contraintes réelles portées et vérifiées contre l'oracle Timefold.**
-Reste, toujours pas démarré : `classroom_assignment/` (dépend de COURSE_PLACEMENT terminé — PLUS
-AUCUNE dépendance manquante désormais), §2.1.b (les adaptateurs
-`solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_course_placement` n'est
-qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification
-de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de `tokio`, non testée
-dans cette session — voir §2.3 point 1).
+
+**CLASSROOM_ASSIGNMENT (`room_constraints.py`, 13 contraintes au total) : démarré — premier lot de
+9/13 porté et vérifié.** Portées : `unassigned_room_assignment_penalty`, `room_conflict_between_
+assignments` (délibérément SANS `hierarchy_overlap`, contrairement à `leaf_classroom_conflict` côté
+COURSE_PLACEMENT — voir son docstring dans `constraints.rs`/`room_constraints.py` : deux enfants
+d'un même cours composé DOIVENT être en conflit normal, c'est ce qui les force vers des salles
+distinctes), `room_conflict_with_fixed_booking`, `room_capacity_hard`, `room_preference_hard`/
+`room_preference_soft_penalty`/`room_preference_soft_reward`, `teacher_preferred_classroom_reward`/
+`division_preferred_classroom_reward`. Restent : la famille `teacher_room_continuity_*`/
+`division_room_continuity_*` (4 contraintes — nécessitent le portage de `_count_room_continuity_
+breaks`, un algorithme PYTHON pur analogue à l'union-find déjà porté pour `classroom_group_capacity`,
+ET le même contournement `if_not_exists`-uni-stream-seulement déjà établi pour `subject_default_
+incompatible_same_day`, probablement DOUBLÉ puisque `teacher/division_room_continuity_with_fixed_
+booking` chaînent DEUX anti-joins distincts).
+
+Nouveauté de domaine notable : `RoomAssignment.classroom_idx` est la PREMIÈRE `#[planning_variable]`
+de ce portage à plage de valeurs PROPRE À CHAQUE ENTITÉ (`candidate_classroom_idxs: Vec<usize>`,
+champ sur l'entité elle-même) plutôt qu'une collection partagée au niveau `Schedule` (comme
+`Course::timeslot_idx` → `Schedule::timeslots()`) — confirmé nativement supporté par `solverforge`
+en lisant son propre guide (`docs/modeling.md`, section "Scalar variables" : "Point it at a
+solution collection for one shared domain, or at a `Vec<usize>` field on the entity for a
+per-entity domain.") et en vérifiant le mécanisme de génération de code exact dans
+`solverforge-macros-0.32.0/src/planning_entity/scalar_variable.rs` (`provider_is_entity_field`,
+génère un accesseur `&entity.#provider_field` au lieu d'appeler une méthode de `Schedule`). Aucun
+contournement nécessaire, juste le même attribut `value_range_provider` utilisé différemment.
+
+Reste par ailleurs, toujours pas démarré : §2.1.b (les adaptateurs `solverforge_engine/*.py` avec
+un vrai `build_problem`/`run_solve` — `score_course_placement`/`score_classroom_assignment` ne sont
+que des fonctions de scoring ad hoc pour la vérification, pas les adaptateurs réels — le mapping
+id BDD réel -> index interne, mentionné dans `classroom_assignment/domain.rs` pour `Classroom`/
+`FixedRoomBooking`/`Preference`, est un détail de CE futur `build_problem`, pas encore écrit), et
+la vérification de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de
+`tokio`, non testée dans cette session — voir §2.3 point 1).
 
 **Erreur corrigée (budget de résolution figé en dur)** : `Schedule` avait reçu un
 `#[planning_solution(..., solver_toml = "solver.toml")]` avec `seconds_spent_limit = 5` codé en dur

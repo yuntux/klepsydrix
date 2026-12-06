@@ -6466,6 +6466,328 @@ def test_classroom_assignment_division_preferred_room_reward(db_session: Session
 
 
 # =====================================================================================
+# CLASSROOM_ASSIGNMENT — tests différentiels contre le port Rust (solverforge), même discipline
+# que les tests `*_matches_rust_port` de COURSE_PLACEMENT plus haut dans ce fichier. Différence de
+# méthode : `calculate_course_heatmap` n'existe pas pour ce domaine (`classroom_assignment_adapter
+# .py` : "Ni explain ni compute_heatmap"), donc l'oracle Timefold est obtenu directement via
+# `SolutionManager.explain` sur un `PlanningRoomTimetable` construit à la main — même stratégie que
+# `test_stability_penalty_matches_rust_port` (COURSE_PLACEMENT) — plutôt que via un helper DB. Les
+# dataclasses `PlanningRoomAssignment`/`PlanningFixedRoomBooking`/`PlanningClassroom`/
+# `PlanningPreference` n'ont aucune dépendance BDD à la construction, donc `db_session` n'est même
+# pas nécessaire ici (contrairement à COURSE_PLACEMENT, contraint par les validateurs SQLAlchemy).
+#
+# Convention de ces tests : les ids `PlanningClassroom` Python sont choisis ÉGAUX aux index Rust
+# (`classroom_idx`/`Classroom.id`, voir `domain.rs` du crate) — rien n'impose cette égalité en
+# général (le futur binding PyO3 fera la vraie traduction id BDD -> index), mais le test est libre
+# de la choisir pour rester simple et lisible des deux côtés.
+# =====================================================================================
+
+def _rust_classroom(id, capacity=None):
+    """Construit un objet Classroom pour `klepsydrix_solver_py.score_classroom_assignment` (voir
+    `_rust_ts` plus haut pour le choix `SimpleNamespace`)."""
+    return types.SimpleNamespace(id=id, capacity=capacity)
+
+
+def _rust_booking(id, classroom_idx, day_of_week, minutes_from_midnight, duration_minutes, week_type="W", period_mask=0):
+    """Construit un objet FixedRoomBooking pour `score_classroom_assignment`."""
+    return types.SimpleNamespace(
+        id=id, classroom_idx=classroom_idx, day_of_week=day_of_week,
+        minutes_from_midnight=minutes_from_midnight, duration_minutes=duration_minutes,
+        week_type=week_type, period_mask=period_mask,
+    )
+
+
+def _rust_room_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
+    """Construit un objet Preference pour `score_classroom_assignment` (struct dupliquée de celle
+    de COURSE_PLACEMENT côté Rust — voir le commentaire de `domain.rs::Preference` — mais le même
+    constructeur `SimpleNamespace` convient aux deux)."""
+    return types.SimpleNamespace(
+        id=id, resource_type=resource_type, resource_id=resource_id, timeslot_idx=timeslot_idx,
+        preference_level=preference_level, week_type=week_type, period_mask=period_mask,
+    )
+
+
+def _rust_assignment(id, day_of_week, minutes_from_midnight, duration_minutes=60, week_type="W", period_mask=0,
+                      timeslot_idx=0, classroom_idx=None, candidate_classroom_idxs=(),
+                      teacher_preferred_classroom_ids=(), division_preferred_classroom_ids=(),
+                      effective_headcount=None):
+    """Construit un objet RoomAssignment pour `score_classroom_assignment`."""
+    return types.SimpleNamespace(
+        id=id, day_of_week=day_of_week, minutes_from_midnight=minutes_from_midnight,
+        duration_minutes=duration_minutes, week_type=week_type, period_mask=period_mask,
+        timeslot_idx=timeslot_idx, classroom_idx=classroom_idx,
+        candidate_classroom_idxs=list(candidate_classroom_idxs),
+        teacher_preferred_classroom_ids=list(teacher_preferred_classroom_ids),
+        division_preferred_classroom_ids=list(division_preferred_classroom_ids),
+        effective_headcount=effective_headcount,
+    )
+
+
+def _room_assignment_matches(solution):
+    """Oracle Timefold pour un `PlanningRoomTimetable` donné — `SolutionManager.explain`, voir le
+    commentaire de section ci-dessus pour pourquoi (pas de `calculate_*_heatmap` pour ce domaine).
+    Retourne `{nom_contrainte: (hard, soft)}` (entiers, pas l'objet `Score` — `HardSoftScore` n'est
+    importé nulle part ailleurs dans ce fichier, autant rester sur des tuples déjà déballés)."""
+    from timefold.solver import SolutionManager
+    from backend.app.solver.timefold_engine.classroom_assignment_adapter import _get_classroom_assignment_solver_factory
+
+    solution_manager = SolutionManager.create(_get_classroom_assignment_solver_factory())
+    score_explanation = solution_manager.explain(solution)
+    return {
+        cmt.constraint_ref.constraint_name: (cmt.score.hard_score, cmt.score.soft_score)
+        for cmt in score_explanation.constraint_match_total_map.values()
+    }
+
+
+def test_room_conflict_between_assignments_matches_rust_port(db_session: Session):
+    """`room_conflict_between_assignments` — PAS de `hierarchy_overlap` (voir son docstring Python
+    et `constraints.rs`) : deux affectations de LA MÊME salle qui se chevauchent sont toujours en
+    conflit, y compris entre enfants d'un même cours composé."""
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1")
+    a1 = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, candidate_classrooms=[room], classroom=room)
+    a2 = PlanningRoomAssignment(id=2, course_id=2, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, candidate_classrooms=[room], classroom=room)
+    solution = PlanningRoomTimetable(classrooms=[room], assignments=[a1, a2])
+    python_hard = _room_assignment_matches(solution).get("Room conflict between assignments", (0, 0))[0]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0]),
+         _rust_assignment(2, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+    )
+    assert breakdown.get("Room conflict between assignments", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : salles distinctes — aucun conflit.
+    room2 = PlanningClassroom(id=1, name="R2")
+    a2_other_room = PlanningRoomAssignment(id=2, course_id=2, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, candidate_classrooms=[room2], classroom=room2)
+    solution_no_conflict = PlanningRoomTimetable(classrooms=[room, room2], assignments=[a1, a2_other_room])
+    assert _room_assignment_matches(solution_no_conflict).get("Room conflict between assignments", (0, 0))[0] == 0
+
+    _, _, breakdown_no_conflict = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1]),
+         _rust_assignment(2, 1, 480, classroom_idx=1, candidate_classroom_idxs=[0, 1])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+    )
+    assert breakdown_no_conflict.get("Room conflict between assignments", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_room_conflict_with_fixed_booking_matches_rust_port(db_session: Session):
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningFixedRoomBooking, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1")
+    booking = PlanningFixedRoomBooking(classroom_id=room.id, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, week_type="W", period_mask=0)
+    assignment = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, candidate_classrooms=[room], classroom=room)
+    solution = PlanningRoomTimetable(classrooms=[room], fixed_bookings=[booking], assignments=[assignment])
+    python_hard = _room_assignment_matches(solution).get("Room conflict with fixed booking", (0, 0))[0]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+        fixed_bookings=[_rust_booking(1, 0, 1, 480, 60)],
+    )
+    assert breakdown.get("Room conflict with fixed booking", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : jour différent — aucun chevauchement.
+    booking_other_day = PlanningFixedRoomBooking(classroom_id=room.id, day_of_week=2, minutes_from_midnight=480, duration_minutes=60, week_type="W", period_mask=0)
+    solution_no_conflict = PlanningRoomTimetable(classrooms=[room], fixed_bookings=[booking_other_day], assignments=[assignment])
+    assert _room_assignment_matches(solution_no_conflict).get("Room conflict with fixed booking", (0, 0))[0] == 0
+
+    _, _, breakdown_no_conflict = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+        fixed_bookings=[_rust_booking(1, 0, 2, 480, 60)],
+    )
+    assert breakdown_no_conflict.get("Room conflict with fixed booking", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_room_capacity_hard_matches_rust_port(db_session: Session):
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1", capacity=20)
+    assignment_over = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, effective_headcount=25, candidate_classrooms=[room], classroom=room)
+    solution = PlanningRoomTimetable(classrooms=[room], assignments=[assignment_over])
+    python_hard = _room_assignment_matches(solution).get("Room capacity exceeded", (0, 0))[0]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0], effective_headcount=25)],
+        classrooms=[_rust_classroom(0, capacity=20)],
+    )
+    assert breakdown.get("Room capacity exceeded", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : effectif <= capacité.
+    assignment_ok = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, effective_headcount=20, candidate_classrooms=[room], classroom=room)
+    solution_ok = PlanningRoomTimetable(classrooms=[room], assignments=[assignment_ok])
+    assert _room_assignment_matches(solution_ok).get("Room capacity exceeded", (0, 0))[0] == 0
+
+    _, _, breakdown_ok = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0], effective_headcount=20)],
+        classrooms=[_rust_classroom(0, capacity=20)],
+    )
+    assert breakdown_ok.get("Room capacity exceeded", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_unassigned_room_assignment_penalty_matches_rust_port(db_session: Session):
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1")
+    assignment_unassigned = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, candidate_classrooms=[room], classroom=None)
+    solution = PlanningRoomTimetable(classrooms=[room], assignments=[assignment_unassigned])
+    python_hard = _room_assignment_matches(solution).get("Unassigned room assignment", (0, 0))[0]
+    assert python_hard == -1
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=None, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+    )
+    assert breakdown.get("Unassigned room assignment", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : affectation résolue.
+    assignment_assigned = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, candidate_classrooms=[room], classroom=room)
+    solution_assigned = PlanningRoomTimetable(classrooms=[room], assignments=[assignment_assigned])
+    assert _room_assignment_matches(solution_assigned).get("Unassigned room assignment", (0, 0))[0] == 0
+
+    _, _, breakdown_assigned = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+    )
+    assert breakdown_assigned.get("Unassigned room assignment", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_room_preference_hard_matches_rust_port(db_session: Session):
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom, PlanningPreference
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1")
+    pref_unsuited = PlanningPreference(id=1, resource_type="Classroom", resource_id=0, timeslot_id=5, preference_level="Unsuited", week_type="W", period_mask=0)
+    assignment = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, timeslot_id=5, candidate_classrooms=[room], classroom=room)
+    solution = PlanningRoomTimetable(classrooms=[room], preferences=[pref_unsuited], assignments=[assignment])
+    python_hard = _room_assignment_matches(solution).get("Room preference unsuited", (0, 0))[0]
+    assert python_hard == -1000
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, timeslot_idx=5, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+        preferences=[_rust_room_pref(1, "Classroom", 0, 5, "Unsuited")],
+    )
+    assert breakdown.get("Room preference unsuited", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : niveau de préférence différent.
+    pref_preferred = PlanningPreference(id=1, resource_type="Classroom", resource_id=0, timeslot_id=5, preference_level="Preferred", week_type="W", period_mask=0)
+    solution_no_match = PlanningRoomTimetable(classrooms=[room], preferences=[pref_preferred], assignments=[assignment])
+    assert _room_assignment_matches(solution_no_match).get("Room preference unsuited", (0, 0))[0] == 0
+
+    _, _, breakdown_no_match = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, timeslot_idx=5, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+        preferences=[_rust_room_pref(1, "Classroom", 0, 5, "Preferred")],
+    )
+    assert breakdown_no_match.get("Room preference unsuited", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_room_preference_soft_penalty_and_reward_matches_rust_port(db_session: Session):
+    """`room_preference_soft_penalty`/`room_preference_soft_reward` — même stratégie que
+    `test_resource_preference_soft_penalty_and_reward_matches_rust_port` (COURSE_PLACEMENT) :
+    copies structurelles exactes de `room_preference_hard`, regroupées en un seul test."""
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom, PlanningPreference
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1")
+    assignment = PlanningRoomAssignment(id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60, timeslot_id=5, candidate_classrooms=[room], classroom=room)
+
+    pref_undesirable = PlanningPreference(id=1, resource_type="Classroom", resource_id=0, timeslot_id=5, preference_level="Undesirable", week_type="W", period_mask=0)
+    solution_penalty = PlanningRoomTimetable(classrooms=[room], preferences=[pref_undesirable], assignments=[assignment])
+    python_soft_penalty = _room_assignment_matches(solution_penalty).get("Room preference undesirable", (0, 0))[1]
+    assert python_soft_penalty == -10
+
+    _, _, breakdown_penalty = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, timeslot_idx=5, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+        preferences=[_rust_room_pref(1, "Classroom", 0, 5, "Undesirable")],
+    )
+    assert breakdown_penalty.get("Room preference undesirable", (0, 0, 0))[:2] == (0, python_soft_penalty)
+
+    pref_preferred = PlanningPreference(id=1, resource_type="Classroom", resource_id=0, timeslot_id=5, preference_level="Preferred", week_type="W", period_mask=0)
+    solution_reward = PlanningRoomTimetable(classrooms=[room], preferences=[pref_preferred], assignments=[assignment])
+    python_soft_reward = _room_assignment_matches(solution_reward).get("Room preference preferred", (0, 0))[1]
+    assert python_soft_reward == 10
+
+    _, _, breakdown_reward = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, timeslot_idx=5, classroom_idx=0, candidate_classroom_idxs=[0])],
+        classrooms=[_rust_classroom(0)],
+        preferences=[_rust_room_pref(1, "Classroom", 0, 5, "Preferred")],
+    )
+    assert breakdown_reward.get("Room preference preferred", (0, 0, 0))[:2] == (0, python_soft_reward)
+
+
+def test_teacher_and_division_preferred_classroom_reward_matches_rust_port(db_session: Session):
+    """`teacher_preferred_classroom_reward`/`division_preferred_classroom_reward` — aucune
+    jointure, regroupées en un seul test (même raisonnement que le test combiné ci-dessus)."""
+    from backend.app.solver.timefold_engine.constraints import PlanningClassroom
+    from backend.app.solver.timefold_engine.room_constraints import PlanningRoomAssignment, PlanningRoomTimetable
+    from klepsydrix_solver_py import score_classroom_assignment
+
+    room = PlanningClassroom(id=0, name="R1")
+    other_room = PlanningClassroom(id=1, name="R2")
+
+    assignment_teacher = PlanningRoomAssignment(
+        id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60,
+        teacher_preferred_classroom_ids=[room.id], candidate_classrooms=[room, other_room], classroom=room,
+    )
+    solution = PlanningRoomTimetable(classrooms=[room, other_room], assignments=[assignment_teacher])
+    python_soft = _room_assignment_matches(solution).get("Teacher preferred classroom reward", (0, 0))[1]
+    assert python_soft == 1
+
+    _, _, breakdown = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], teacher_preferred_classroom_ids=[0])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+    )
+    assert breakdown.get("Teacher preferred classroom reward", (0, 0, 0))[:2] == (0, python_soft)
+
+    # Cas négatif : salle assignée différente de la préférée.
+    assignment_teacher_other = PlanningRoomAssignment(
+        id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60,
+        teacher_preferred_classroom_ids=[room.id], candidate_classrooms=[room, other_room], classroom=other_room,
+    )
+    solution_no_reward = PlanningRoomTimetable(classrooms=[room, other_room], assignments=[assignment_teacher_other])
+    assert _room_assignment_matches(solution_no_reward).get("Teacher preferred classroom reward", (0, 0))[1] == 0
+
+    _, _, breakdown_no_reward = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=1, candidate_classroom_idxs=[0, 1], teacher_preferred_classroom_ids=[0])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+    )
+    assert breakdown_no_reward.get("Teacher preferred classroom reward", (0, 0, 0))[:2] == (0, 0)
+
+    # Pendant Division.
+    assignment_division = PlanningRoomAssignment(
+        id=1, course_id=1, day_of_week=1, minutes_from_midnight=480, duration_minutes=60,
+        division_preferred_classroom_ids=[room.id], candidate_classrooms=[room, other_room], classroom=room,
+    )
+    solution_division = PlanningRoomTimetable(classrooms=[room, other_room], assignments=[assignment_division])
+    python_soft_div = _room_assignment_matches(solution_division).get("Division preferred classroom reward", (0, 0))[1]
+    assert python_soft_div == 1
+
+    _, _, breakdown_division = score_classroom_assignment(
+        [_rust_assignment(1, 1, 480, classroom_idx=0, candidate_classroom_idxs=[0, 1], division_preferred_classroom_ids=[0])],
+        classrooms=[_rust_classroom(0), _rust_classroom(1)],
+    )
+    assert breakdown_division.get("Division preferred classroom reward", (0, 0, 0))[:2] == (0, python_soft_div)
+
+
+# =====================================================================================
 # Continuité de salle (room_constraints.py, teacher_room_continuity_penalty /
 # division_room_continuity_penalty / *_with_fixed_booking) — "cours consécutif" = le prochain
 # cours RÉEL de ce jour pour cette personne, même à travers un trou (heure libre), pas seulement
