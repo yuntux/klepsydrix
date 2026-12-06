@@ -56,6 +56,34 @@ pub struct ClassPartLink {
     pub class_part_b_id: usize,
 }
 
+/// Miroir de la vraie `PlanningTeacher` côté Python — un simple `id`, le reste (nom/code...)
+/// n'est consommé par aucune contrainte. Nécessaire pour `teacher_max_hours_per_day` (et toute
+/// la famille `teacher_max_*`/`teacher_only_one_half_day_*`/`teacher_late_start_*` à venir) :
+/// Python fait `for_each(PlanningTeacher).join(PlanningCourse, Joiners.filtering(_course_has_
+/// teacher))`, un vrai problem fact séparé des cours, pas une liste d'ids dérivée des cours (les
+/// deux sont équivalents en pratique — un professeur sans aucun cours ne peut jamais violer une
+/// contrainte de volume horaire — mais autant mirroir le vrai domaine).
+#[problem_fact]
+pub struct Teacher {
+    #[planning_id]
+    pub id: usize,
+}
+
+/// Miroir PARTIEL de la vraie `PlanningResourceConstraint` côté Python — seul `max_hours_per_day`
+/// existe pour l'instant (`teacher_max_hours_per_day`, première contrainte de la famille
+/// `teacher_max_*`/`division_max_*` à être portée) ; `max_hours_per_am`/`max_hours_per_pm`/
+/// `only_one_half_day_per_day`/`late_start_time`/`late_start_days_per_week`/`early_end_time`/
+/// `early_end_days_per_week`/... restent absents, à ajouter au fil des prochaines contraintes de
+/// cette famille qui en ont besoin (même discipline que partout ailleurs dans ce portage).
+#[problem_fact]
+pub struct ResourceConstraint {
+    #[planning_id]
+    pub id: usize,
+    pub resource_type: String,
+    pub resource_id: usize,
+    pub max_hours_per_day: Option<i64>,
+}
+
 #[problem_fact]
 pub struct Preference {
     #[planning_id]
@@ -121,6 +149,12 @@ pub struct Schedule {
 
     #[problem_fact_collection]
     pub class_part_links: Vec<ClassPartLink>,
+
+    #[problem_fact_collection]
+    pub teachers: Vec<Teacher>,
+
+    #[problem_fact_collection]
+    pub resource_constraints: Vec<ResourceConstraint>,
 
     #[planning_entity_collection]
     pub courses: Vec<Course>,

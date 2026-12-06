@@ -992,11 +992,35 @@ explicitement (cas "les deux cours non placés").
 
 Suite verte (1002 tests, 13 différentiels).
 
-Reste donc, pour COURSE_PLACEMENT : ~46 contraintes réelles. Les contraintes `teacher_max_*`/`division_max_*`
-groupent par demi-journée/semaine — IndexedPresence côté `solverforge`, voir `tests/readme_examples/
-nurses/shift.rs` — ce qui demandera un nouveau motif ; les contraintes `course_to_course_*`/
+**`teacher_max_hours_per_day` portée** : PREMIÈRE contrainte de ce portage à utiliser `group_by`
+— nouveaux `#[problem_fact]` `Teacher` (juste un `id`) et `ResourceConstraint` (partiel, seul
+`max_hours_per_day` existe pour l'instant). **Découverte d'API qui change la suite de cette
+famille** : `JoinedGroupedStream` (retour de `group_by`) n'expose QUE `.penalize()`/`.reward()`/
+`.named()` — ni `.filter()` ni `.join()` après (vérifié en lisant `joined_grouped_stream.rs` du
+crate), contrairement à l'enchaînement Python `group_by(...).join(PlanningResourceConstraint,
+...).filter(...).penalize(...)`. Contournement : résoudre `ResourceConstraint` AVANT le
+`group_by` (4ᵉ entité jointe via `filtering_on`), embarquer la limite DANS la clé de regroupement
+(`(teacher_id, day, max_hours_per_day)`), et déplacer le `.filter()` dans la fonction de poids de
+`.penalize()` elle-même (`JoinedGroupedStream::penalize` prend UNE SEULE fonction `Fn(&K,&R) ->
+Score`, pas un couple poids-de-base/multiplicateur — renvoyer `of_hard(0)` pour un groupe non
+violé reproduit le même score net, mais `match_count` compte alors tous les groupes ayant une
+`ResourceConstraint`, pas seulement les groupes en violation — divergence documentée dans le
+docstring Rust, sans incidence sur les tests qui ne lisent jamais `match_count`). **Bug trouvé et
+corrigé avant tout test** : poids `(count - max) * 10` oublié le facteur `* 1000` du poids de base
+Python (`of_hard(1000)` multiplié par l'entier de la lambda, pas un `.filter()` + poids fixe) —
+repéré en comparant au résultat exact de la fixture Python existante
+(`test_teacher_max_hours_per_day_penalizes_excess`, `-10000` attendu, pas `-10`). Suite verte
+(1003 tests, 14 différentiels).
+
+Cette découverte d'API (pas de `.filter()`/`.join()` après `group_by`) s'appliquera à TOUTE la
+famille `teacher_max_*`/`division_max_*` restante (~15 contraintes) — certaines plus complexes
+(groupement par `ConstraintCollectors.to_set()` plutôt que `count_bi()`, nécessitant un
+équivalent `to_set`/`collect_vec` côté `solverforge`, voir `src/stream/collector/collect_vec.rs`
+du crate, pas encore utilisé dans ce portage).
+
+Reste donc, pour COURSE_PLACEMENT : ~45 contraintes réelles. Les contraintes `course_to_course_*`/
 `subject_*` dépendent de `PlanningCourseToCourseConstraint`/logique chronologique, pas encore
-abordées). Reste aussi, toujours pas démarré : tout `classroom_assignment/` (dépend de
+abordées. Reste aussi, toujours pas démarré : tout `classroom_assignment/` (dépend de
 COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs `solverforge_engine/*.py` avec un vrai
 `build_problem`/`run_solve` — `score_course_placement` n'est qu'une fonction de scoring ad hoc pour
 la vérification, pas l'adaptateur réel), et la vérification de la compatibilité

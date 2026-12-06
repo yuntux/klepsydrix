@@ -2371,6 +2371,12 @@ def _rust_link(id, class_part_a_id, class_part_b_id):
     return types.SimpleNamespace(id=id, class_part_a_id=class_part_a_id, class_part_b_id=class_part_b_id)
 
 
+def _rust_rc(id, resource_type, resource_id, max_hours_per_day=None):
+    """Construit un objet ResourceConstraint pour `klepsydrix_solver_py.score_course_placement`
+    (voir `_rust_ts` ci-dessus)."""
+    return types.SimpleNamespace(id=id, resource_type=resource_type, resource_id=resource_id, max_hours_per_day=max_hours_per_day)
+
+
 def _rust_pref(id, resource_type, resource_id, timeslot_idx, preference_level, week_type="W", period_mask=0):
     """Construit un objet Preference pour `klepsydrix_solver_py.score_course_placement` (voir
     `_rust_ts` ci-dessus)."""
@@ -2966,6 +2972,53 @@ def test_group_link_conflict_matches_rust_port(db_session: Session):
         [_rust_link(0, min(cp1.id, cp2.id), max(cp1.id, cp2.id))],
     )
     assert breakdown_unplaced.get("Group link conflict", (0, 0, 0))[:2] == (0, 0)
+
+
+def test_teacher_max_hours_per_day_matches_rust_port(db_session: Session):
+    """`teacher_max_hours_per_day` : même fixture que `test_teacher_max_hours_per_day_penalizes_
+    excess` plus haut (3 cours de 30 min sur 3 créneaux du même jour, limite à 2 "heures" — en
+    réalité 2 COURS, voir le docstring Rust de la contrainte : `count_bi()` compte des cours, pas
+    des minutes, un écart déjà présent côté Python que ce portage reproduit à l'identique)."""
+    from backend.app.solver.timefold_engine.course_placement_adapter import explain_timetable_score
+    from klepsydrix_solver_py import score_course_placement
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MHDR", "first_name": "Prof", "last_name": "Mhdr", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_hours_per_day": 2})
+    db_session.commit()
+
+    timeslots = []
+    courses = []
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        timeslots.append(ts)
+        courses.append(Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        }))
+    db_session.commit()
+
+    result = explain_timetable_score(db_session, school.id)
+    python_hard = result["matches"]["Teacher max hours per day"]["hard"]
+    assert python_hard == -10000
+
+    _, _, breakdown = score_course_placement(
+        [_rust_ts(i, ts.day_of_week, ts.minutes_from_midnight) for i, ts in enumerate(timeslots)],
+        [_rust_course(c.id, i, duration_minutes=30, teacher_ids=[teacher.id]) for i, c in enumerate(courses)],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, max_hours_per_day=2)],
+    )
+    assert breakdown.get("Teacher max hours per day", (0, 0, 0))[:2] == (python_hard, 0)
+
+    # Cas négatif : même professeur, un seul cours ce jour — sous la limite, aucune pénalité.
+    _, _, breakdown_under_limit = score_course_placement(
+        [_rust_ts(0, timeslots[0].day_of_week, timeslots[0].minutes_from_midnight)],
+        [_rust_course(courses[0].id, 0, duration_minutes=30, teacher_ids=[teacher.id])],
+        [], [], [teacher.id],
+        [_rust_rc(0, "Teacher", teacher.id, max_hours_per_day=2)],
+    )
+    assert breakdown_under_limit.get("Teacher max hours per day", (0, 0, 0))[:2] == (0, 0)
 
 
 def test_course_day_overflow_matches_rust_port(db_session: Session):

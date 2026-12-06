@@ -148,11 +148,13 @@ fn course_overlaps_break_boundary(
 }
 
 use solverforge::prelude::*;
-use solverforge::stream::joiner::{equal_bi, equal_on};
+use solverforge::stream::collector::count;
+use solverforge::stream::joiner::{equal_bi, equal_on, filtering_on};
 use solverforge::stream::relational::{operator::Pair, Leaf};
 
-use solverforge::stream::joiner::filtering_on;
-use crate::course_placement::domain::{ClassPartLink, Course, Preference, Schedule, Timeslot};
+use crate::course_placement::domain::{
+    ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
+};
 
 /// Miroir de `constraints.py::teacher_conflict` : auto-jointure de paire unique sur `Course`
 /// (`left.id < right.id`, voir `doc/quick_start/schedule.rs::two_shifts_a_day` du crate
@@ -711,6 +713,73 @@ pub fn group_link_conflict() -> impl IncrementalConstraint<Schedule, HardSoftSco
         .named("Group link conflict")
 }
 
+/// Miroir de `constraints.py::teacher_max_hours_per_day` — PREMIÈRE contrainte de ce portage à
+/// utiliser `group_by` (voir `~/.cargo/.../solverforge-scoring-0.32.0/src/stream/group_by_quad.rs`
+/// — `group_by` prend une SEULE fonction de clé à arité aplatie `Fn(&A,&B,&C,&D) -> GK`, pas deux
+/// fonctions séparées comme `constraint_factory.group_by(key1_fn, key2_fn, collector)` côté
+/// Python ; la clé composite `(teacher_id, day, rc.max_hours_per_day)` remplace les deux lambdas
+/// Python). **Découverte de contrainte d'API** : `JoinedGroupedStream` (le type retourné par
+/// `group_by`) n'expose QUE `.penalize()`/`.reward()`/`.named()` — ni `.filter()` ni `.join()`
+/// après un `group_by` (vérifié en lisant `joined_grouped_stream.rs` du crate : aucune autre
+/// méthode). Impossible donc de reproduire tel quel l'enchaînement Python `group_by(...).join(
+/// PlanningResourceConstraint, ...).filter(...).penalize(...)` — obligé de résoudre
+/// `ResourceConstraint` **avant** le `group_by` (4ᵉ entité jointe, via `filtering_on` — une seule
+/// condition combinée `resource_type == "Teacher" && resource_id == teacher.id`, pas besoin de
+/// `.and(equal_on(...))` ici puisque `resource_type` est une constante littérale, pas une vraie
+/// clé d'égalité à indexer), et d'embarquer `max_hours_per_day` DANS la
+/// clé de regroupement elle-même (tous les cours d'un même groupe partagent le même professeur,
+/// donc la même `ResourceConstraint`) ; le filtre "`count > max_hours_per_day`" devient alors un
+/// `match` dans la fonction de poids de `.penalize()` (qui renvoie directement le `HardSoftScore`
+/// — `JoinedGroupedStream::penalize` prend UNE SEULE fonction `Fn(&K, &R) -> Score`, pas un couple
+/// poids-de-base/multiplicateur comme les `.penalize(base, multiplicateur)` d'un
+/// `IncrementalConstraint` ordinaire) plutôt qu'un `.filter()` séparé — équivalent pour le
+/// SCORE (`of_hard(0)` quand non violé), mais `match_count` (3ᵉ élément du triplet retourné par
+/// `analyze()`) compte alors tous
+/// les groupes (professeur, jour) ayant une `ResourceConstraint` avec `max_hours_per_day` défini,
+/// PAS seulement ceux en violation — divergence connue et délibérée, documentée ici plutôt que
+/// cachée, sans incidence sur les tests différentiels (qui ne lisent que `(hard, soft)`, jamais
+/// le compte).
+pub fn teacher_max_hours_per_day() -> impl IncrementalConstraint<Schedule, HardSoftScore> {
+    ConstraintFactory::<Schedule, HardSoftScore>::new()
+        .for_each(Schedule::teachers())
+        .join((
+            ConstraintFactory::<Schedule, HardSoftScore>::new().for_each(Schedule::courses()),
+            |teacher: &Teacher, course: &Course| course.teacher_ids.contains(&teacher.id),
+        ))
+        .join((
+            Schedule::timeslots(),
+            equal_on(
+                |row: &Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>| row.right.entity.timeslot_idx,
+                |ts: &Leaf<'_, Timeslot>| Some(ts.entity.index),
+            ),
+        ))
+        .join((
+            Schedule::resource_constraints(),
+            filtering_on(
+                |row: &Pair<Pair<Leaf<'_, Teacher>, Leaf<'_, Course>>, Leaf<'_, Timeslot>>,
+                 rc: &Leaf<'_, ResourceConstraint>| {
+                    rc.entity.resource_type == "Teacher" && rc.entity.resource_id == row.left.left.entity.id
+                },
+            ),
+        ))
+        .group_by(
+            |teacher: &Teacher, _course: &Course, ts: &Timeslot, rc: &ResourceConstraint| {
+                (teacher.id, ts.day_of_week, rc.max_hours_per_day)
+            },
+            count(),
+        )
+        .penalize(|key: &(usize, i64, Option<i64>), count: &usize| match key.2 {
+            // Miroir de `.penalize(HardSoftScore.of_hard(1000), lambda ...: int((count -
+            // rc.max_hours_per_day) * 10))` côté Python : le poids de base `of_hard(1000)` est
+            // MULTIPLIÉ par l'entier retourné par la lambda, pas additionné — `* 1000` explicite
+            // ici puisque `JoinedGroupedStream::penalize` ne prend qu'une seule fonction de poids
+            // qui renvoie directement le `Score` final (voir le docstring de la fonction).
+            Some(max) if (*count as i64) > max => HardSoftScore::of_hard((*count as i64 - max) * 10 * 1000),
+            _ => HardSoftScore::of_hard(0),
+        })
+        .named("Teacher max hours per day")
+}
+
 #[solverforge_constraints]
 pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
     (
@@ -730,5 +799,6 @@ pub fn define_constraints() -> impl ConstraintSet<Schedule, HardSoftScore> {
         resource_preference_soft_penalty(),
         resource_preference_soft_reward(),
         group_link_conflict(),
+        teacher_max_hours_per_day(),
     )
 }

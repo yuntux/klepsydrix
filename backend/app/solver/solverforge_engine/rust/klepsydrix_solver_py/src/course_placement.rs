@@ -7,7 +7,9 @@ use std::collections::HashMap;
 
 use pyo3::prelude::*;
 
-use klepsydrix_solver_core::course_placement::{ClassPartLink, Course, Preference, Schedule, Timeslot};
+use klepsydrix_solver_core::course_placement::{
+    ClassPartLink, Course, Preference, ResourceConstraint, Schedule, Teacher, Timeslot,
+};
 use solverforge::analyze;
 
 /// Miroirs PyO3 de `Timeslot`/`Preference`/`Course` (`klepsydrix_solver_core::course_placement`)
@@ -121,6 +123,27 @@ impl From<PyClassPartLink> for ClassPartLink {
     }
 }
 
+/// `Teacher` n'a qu'un `id` (voir domain.rs) — pas de struct `PyTeacher` dédiée, `teacher_ids:
+/// Vec<usize>` du côté Python se transforme directement en `Vec<Teacher>`.
+#[derive(FromPyObject)]
+struct PyResourceConstraint {
+    id: usize,
+    resource_type: String,
+    resource_id: usize,
+    max_hours_per_day: Option<i64>,
+}
+
+impl From<PyResourceConstraint> for ResourceConstraint {
+    fn from(rc: PyResourceConstraint) -> Self {
+        ResourceConstraint {
+            id: rc.id,
+            resource_type: rc.resource_type,
+            resource_id: rc.resource_id,
+            max_hours_per_day: rc.max_hours_per_day,
+        }
+    }
+}
+
 /// Score un `Schedule` (toutes les contraintes réelles portées à date, voir
 /// `klepsydrix_solver_core::course_placement::define_constraints`) à partir de tuples scalaires
 /// `Timeslot`/`Course` — PAS encore le vrai `build_problem` (celui-ci viendra une fois
@@ -145,18 +168,25 @@ impl From<PyClassPartLink> for ClassPartLink {
 /// cette limite et reste lisible/maintenable au fil des contraintes futures (chaque nouveau champ
 /// = un ajout nommé, jamais un décalage de position à répercuter partout).
 #[pyfunction]
-#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new()))]
+#[pyo3(signature = (timeslots, courses, preferences=Vec::new(), class_part_links=Vec::new(), teacher_ids=Vec::new(), resource_constraints=Vec::new()))]
 fn score_course_placement(
     timeslots: Vec<PyTimeslot>,
     courses: Vec<PyCourse>,
     preferences: Vec<PyPreference>,
     class_part_links: Vec<PyClassPartLink>,
+    teacher_ids: Vec<usize>,
+    resource_constraints: Vec<PyResourceConstraint>,
 ) -> (i64, i64, HashMap<String, (i64, i64, usize)>) {
     let timeslots = timeslots.into_iter().map(Timeslot::from).collect();
     let preferences = preferences.into_iter().map(Preference::from).collect();
     let class_part_links = class_part_links.into_iter().map(ClassPartLink::from).collect();
+    let teachers = teacher_ids.into_iter().map(|id| Teacher { id }).collect();
+    let resource_constraints = resource_constraints.into_iter().map(ResourceConstraint::from).collect();
     let courses = courses.into_iter().map(Course::from).collect();
-    let schedule = Schedule { timeslots, preferences, class_part_links, courses, score: None };
+    let schedule = Schedule {
+        timeslots, preferences, class_part_links, teachers, resource_constraints, courses,
+        score: None,
+    };
     let analysis = analyze(&schedule);
     let breakdown = analysis
         .constraints
