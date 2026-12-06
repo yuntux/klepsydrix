@@ -55,6 +55,7 @@
 //! champ `_idx` plutôt que `_id` rend cette convention visible au premier coup d'œil.
 
 use solverforge::prelude::*;
+use solverforge::SolverConfig;
 
 use crate::classroom_assignment::constraints::define_room_constraints;
 
@@ -153,7 +154,11 @@ pub struct RoomAssignment {
     pub classroom_idx: Option<usize>,
 }
 
-#[planning_solution(constraints = "define_room_constraints")]
+// §2.1.b (plan_migration_multi_solver.md) — même motif que `course_placement::domain::Schedule` :
+// `config = "classroom_assignment_solver_config"` traduit dynamiquement `engine_protocol.
+// TerminationPolicy` -> `SolverConfig` (PAS un `solver.toml` figé, voir son commentaire complet
+// côté `course_placement`).
+#[planning_solution(constraints = "define_room_constraints", config = "classroom_assignment_solver_config")]
 pub struct Schedule {
     #[problem_fact_collection]
     pub classrooms: Vec<Classroom>,
@@ -170,6 +175,27 @@ pub struct Schedule {
     #[planning_entity_collection]
     pub assignments: Vec<RoomAssignment>,
 
+    // Les 3 champs de `engine_protocol.TerminationPolicy` (Python) — voir le commentaire complet
+    // sur les champs homologues de `course_placement::domain::Schedule` (même rôle, même
+    // justification, rien de spécifique à CLASSROOM_ASSIGNMENT ici).
+    pub spent_limit_seconds: u64,
+    pub best_score_feasible: bool,
+    pub unimproved_spent_limit_seconds: Option<u64>,
+
     #[planning_score]
     pub score: Option<HardSoftScore>,
+}
+
+/// Voir `course_placement::domain::course_placement_solver_config` pour la justification
+/// complète (`best_score_feasible` -> `i64::MIN` au niveau soft, pas un wildcard — identique ici).
+fn classroom_assignment_solver_config(solution: &Schedule, mut config: SolverConfig) -> SolverConfig {
+    config.termination = Some(solverforge::config::TerminationConfig {
+        seconds_spent_limit: Some(solution.spent_limit_seconds),
+        unimproved_seconds_spent_limit: solution.unimproved_spent_limit_seconds,
+        best_score_limit: solution
+            .best_score_feasible
+            .then(|| format!("0hard/{}soft", i64::MIN)),
+        ..Default::default()
+    });
+    config
 }

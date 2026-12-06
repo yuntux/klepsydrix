@@ -8,11 +8,14 @@ from backend.app.core.database import DEFAULT_DB_NAME
 from backend.app.solver.engine_protocol import TerminationPolicy, resolve_engine
 from backend.app.solver.solver_orchestration import SOLVER_ENGINE, SolverState, _run_job
 from backend.app.solver.timefold_engine.classroom_assignment_adapter import TIMEFOLD_CLASSROOM_ASSIGNMENT
+from backend.app.solver.solverforge_engine.classroom_assignment_adapter import SOLVERFORGE_CLASSROOM_ASSIGNMENT
 
 # Registre PROPRE à ce fichier d'entrée — voir course_placement_solver.py pour le même principe.
+# SOLVER_ENGINE (solver_orchestration.py) reste figée à "timefold" — ajouter "solverforge" ici ne
+# change aucun comportement de production tant qu'elle n'est pas basculée.
 _ENGINES = {
     "timefold": TIMEFOLD_CLASSROOM_ASSIGNMENT,
-    # "solverforge": ... (Phase 2, plan_migration_multi_solver.md)
+    "solverforge": SOLVERFORGE_CLASSROOM_ASSIGNMENT,
 }
 
 

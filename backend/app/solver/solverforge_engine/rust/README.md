@@ -302,6 +302,18 @@ libère tout sans risque, tout se recompile normalement derrière.
   Câblé dans `course_placement_solver.py` (`"solverforge": SOLVERFORGE_COURSE_PLACEMENT`) —
   `SOLVER_ENGINE` reste figée à `"timefold"`, aucun changement de production. Vérifié par 2 tests
   d'intégration de bout en bout sur BDD réelle (`build_problem` -> `run_solve` -> `write_back`).
-- ⏳ `solverforge_engine/classroom_assignment_adapter.py` — même étape pour CLASSROOM_ASSIGNMENT,
-  pas encore démarrée (son propre `MANAGER`/vraie résolution restent à câbler ; `score_classroom_
-  assignment` n'est encore qu'une fonction de scoring ad hoc pour la vérification).
+- ✅ **`solverforge_engine/classroom_assignment_adapter.py` — même étape pour CLASSROOM_ASSIGNMENT,
+  sans nouvelle découverte structurelle** (les deux leçons de COURSE_PLACEMENT — pile `rayon`,
+  variable de décision manquante — anticipées, pas redécouvertes). `classroom_assignment_common
+  .py::gather_classroom_assignment_data` extrait d'abord (§2.1.a, comme annoncé : seulement une
+  fois le portage Rust de ce domaine terminé), `PreferenceData` réutilisée depuis `course_
+  placement_common.py` (même classe partagée que côté Python réel). Puis `klepsydrix_solver_core::
+  classroom_assignment::MANAGER` (même motif, un `SolverManager` par domaine) et l'adaptateur,
+  câblés dans `classroom_assignment_solver.py` ET `optimize_pipeline_solver.py`.
+  **Différence de conversion** : `timeslot_idx` n'est PAS un index à traduire ici (pas d'entité
+  `Timeslot` dans ce domaine, voir `domain.rs`) — l'id BDD réel convient directement ; seul
+  `classroom_idx` (et `candidate_classroom_idxs`/`FixedRoomBooking.classroom_idx`/`Preference.
+  resource_id` pour une préférence "Classroom") a besoin du mapping id<->index.
+  Vérifié par 2 tests Rust autonomes (`solve_tests.rs`) et 2 tests d'intégration Python de bout en
+  bout sur BDD réelle. Les DEUX domaines ont maintenant une vraie résolution SolverForge câblée,
+  toujours derrière `SOLVER_ENGINE = "timefold"` (aucun changement de production).

@@ -10,18 +10,21 @@ from backend.app.solver.engine_protocol import TerminationPolicy, resolve_engine
 from backend.app.solver.solver_orchestration import SOLVER_ENGINE, SolverState, _run_job
 from backend.app.solver.timefold_engine.classroom_assignment_adapter import TIMEFOLD_CLASSROOM_ASSIGNMENT
 from backend.app.solver.timefold_engine.course_placement_adapter import TIMEFOLD_COURSE_PLACEMENT
+from backend.app.solver.solverforge_engine.classroom_assignment_adapter import SOLVERFORGE_CLASSROOM_ASSIGNMENT
+from backend.app.solver.solverforge_engine.course_placement_adapter import SOLVERFORGE_COURSE_PLACEMENT
 
 # Registres PROPRES à ce fichier d'entrée, un par domaine — construits directement depuis les
 # adaptateurs timefold_engine/, jamais en important course_placement_solver.py ou
 # classroom_assignment_solver.py (voir engine_protocol.py : les 3 fichiers d'entrée sont des
-# "peers", ils ne s'importent jamais entre eux).
+# "peers", ils ne s'importent jamais entre eux). SOLVER_ENGINE (solver_orchestration.py) reste
+# figée à "timefold" — ajouter "solverforge" ici ne change aucun comportement de production.
 _COURSE_PLACEMENT_ENGINES = {
     "timefold": TIMEFOLD_COURSE_PLACEMENT,
-    # "solverforge": ... (Phase 2, plan_migration_multi_solver.md)
+    "solverforge": SOLVERFORGE_COURSE_PLACEMENT,
 }
 _CLASSROOM_ASSIGNMENT_ENGINES = {
     "timefold": TIMEFOLD_CLASSROOM_ASSIGNMENT,
-    # "solverforge": ... (Phase 2, plan_migration_multi_solver.md)
+    "solverforge": SOLVERFORGE_CLASSROOM_ASSIGNMENT,
 }
 
 

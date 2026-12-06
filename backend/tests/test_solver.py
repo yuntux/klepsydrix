@@ -7534,3 +7534,96 @@ def test_solverforge_course_placement_adapter_resolves_a_quinzaine_course(db_ses
     assert quinzaine.timeslot_id == ts1.id
     assert fixed_on_a.timeslot_id == ts1.id
 
+
+# =====================================================================================
+# Adaptateur SolverForge CLASSROOM_ASSIGNMENT (solverforge_engine/classroom_assignment_adapter.py,
+# plan_migration_multi_solver.md §2.1.b) — même démarche que les tests d'intégration COURSE_
+# PLACEMENT ci-dessus (build_problem -> run_solve -> write_back sur BDD réelle, pas un test
+# différentiel par contrainte).
+# =====================================================================================
+
+def test_solverforge_classroom_assignment_adapter_resolves_group_requirement_and_cascades(db_session: Session):
+    """Pendant SolverForge de `test_classroom_assignment_resolves_group_requirement_on_parent_and_
+    cascades` (oracle Timefold) — une exigence de groupe (3 salles) sur le cours parent doit être
+    résolue en 3 salles DISTINCTES du groupe, et la ligne de groupe doit disparaître une fois les
+    3 unités consommées (write-back = mécanisme de sortie de domaine, voir plan salles §3.4)."""
+    from backend.app.solver.engine_protocol import TerminationPolicy
+    from backend.app.solver.solverforge_engine.classroom_assignment_adapter import SOLVERFORGE_CLASSROOM_ASSIGNMENT
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    t1 = Teacher.create(db_session, {"code": "T_SFCA1", "first_name": "Prof", "last_name": "A", "school_id": school.id})
+    t2 = Teacher.create(db_session, {"code": "T_SFCA2", "first_name": "Prof", "last_name": "B", "school_id": school.id})
+    t3 = Teacher.create(db_session, {"code": "T_SFCA3", "first_name": "Prof", "last_name": "C", "school_id": school.id})
+
+    group_labos = Classroom.create(db_session, {"code": "SF-GRP-LABOS", "name": "Labos", "school_id": school.id})
+    l1 = Classroom.create(db_session, {"code": "SF-L1", "name": "Labo 1", "school_id": school.id, "parent_classroom_id": group_labos.id})
+    l2 = Classroom.create(db_session, {"code": "SF-L2", "name": "Labo 2", "school_id": school.id, "parent_classroom_id": group_labos.id})
+    l3 = Classroom.create(db_session, {"code": "SF-L3", "name": "Labo 3", "school_id": school.id, "parent_classroom_id": group_labos.id})
+
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+    parent = Course.create(db_session, {
+        "is_composed": True, "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "timeslot_id": ts1.id, "teacher_ids": [t1.id, t2.id, t3.id],
+    })
+    group_req = CourseClassroomRequirement.create(db_session, {"course_id": parent.id, "classroom_id": group_labos.id, "quantity": 3})
+    db_session.commit()
+
+    problem = SOLVERFORGE_CLASSROOM_ASSIGNMENT.build_problem(db_session, school.id)
+    policy = TerminationPolicy(spent_limit_seconds=10, best_score_feasible=True)
+    solution = SOLVERFORGE_CLASSROOM_ASSIGNMENT.run_solve(
+        problem, policy, on_progress=lambda h, s: None, on_started=lambda handle: None,
+    )
+    SOLVERFORGE_CLASSROOM_ASSIGNMENT.write_back(db_session, school.id, solution)
+    db_session.commit()
+
+    resolved_rooms = {
+        req.classroom_id for req in db_session.query(CourseClassroomRequirement).filter(
+            CourseClassroomRequirement.course_id == parent.id
+        ).all()
+    }
+    assert resolved_rooms == {l1.id, l2.id, l3.id}
+    assert db_session.get(CourseClassroomRequirement, group_req.id) is None, "la ligne de groupe devrait avoir disparu, les 3 unités consommées"
+
+
+def test_solverforge_classroom_assignment_adapter_respects_capacity(db_session: Session):
+    """Pendant SolverForge de `test_classroom_assignment_respects_capacity` (même construction :
+    une seule salle candidate, capacité numérique insuffisante pour l'effectif du cours) — soit
+    non résolu (`unassigned_room_assignment_penalty`), soit résolu en violant la capacité
+    (`room_capacity_hard`) : dans les deux cas exactement -1 hard, jamais 0 (aucune salle ne peut
+    silencieusement "convenir" à un effectif trop grand)."""
+    from backend.app.solver.engine_protocol import TerminationPolicy
+    from backend.app.solver.solverforge_engine.classroom_assignment_adapter import SOLVERFORGE_CLASSROOM_ASSIGNMENT
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_SFCAP", "first_name": "Prof", "last_name": "Cap", "school_id": school.id})
+    division = Division.create(db_session, {"code": "DIV_SFCAP", "name": "Div Cap", "student_count": 28, "color": "#000", "school_id": school.id})
+    ts1 = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": 480})
+
+    group_small = Classroom.create(db_session, {"code": "SF-GRP-SMALL", "name": "Petit groupe", "school_id": school.id, "capacity": 25})
+    Classroom.create(db_session, {"code": "SF-S1", "name": "Petite salle", "school_id": school.id, "capacity": 25, "parent_classroom_id": group_small.id})
+
+    course = Course.create(db_session, {
+        "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+        "timeslot_id": ts1.id, "teacher_ids": [teacher.id], "division_ids": [division.id],
+    })
+    CourseClassroomRequirement.create(db_session, {"course_id": course.id, "classroom_id": group_small.id, "quantity": 1})
+    db_session.commit()
+
+    problem = SOLVERFORGE_CLASSROOM_ASSIGNMENT.build_problem(db_session, school.id)
+    policy = TerminationPolicy(spent_limit_seconds=10, best_score_feasible=True)
+    # `SolverForgeClassroomAssignmentSolution` (contrairement à l'objet Timefold) ne porte pas le
+    # score lui-même (voir engine_protocol.py — jamais lu par l'orchestrateur réel, qui passe
+    # exclusivement par `on_progress`) : capturé ici depuis la DERNIÈRE notification de progression.
+    last_score = []
+    solution = SOLVERFORGE_CLASSROOM_ASSIGNMENT.run_solve(
+        problem, policy,
+        on_progress=lambda hard, soft: last_score.append((hard, soft)),
+        on_started=lambda handle: None,
+    )
+    SOLVERFORGE_CLASSROOM_ASSIGNMENT.write_back(db_session, school.id, solution)
+    db_session.commit()
+
+    assert last_score[-1][0] == -1, "aucune salle ne peut silencieusement convenir à un effectif trop grand"
+

@@ -1416,11 +1416,42 @@ comportement de production. Vérifié par 2 tests d'intégration de bout en bout
 `compute_heatmap` restent `None` côté SolverForge (non implémentés, voir engine_protocol.py —
 optionnels pour cette raison).
 
-Reste : la même étape pour CLASSROOM_ASSIGNMENT (son propre `MANAGER`/vraie résolution, jamais
-câblés — seul COURSE_PLACEMENT a `klepsydrix_solver_core::course_placement::MANAGER` pour
-l'instant ; `ensure_large_stack_rayon_pool` est déjà partagée au niveau du crate, pas à refaire),
-et la vérification de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver` (dépend de
-`tokio`, non testée dans cette session — voir §2.3 point 1).
+**§2.1.b exécuté pour CLASSROOM_ASSIGNMENT — même étape, sans nouvelle découverte structurelle**
+(les deux leçons de COURSE_PLACEMENT ci-dessus — pile `rayon`/variable de décision manquante — ont
+été anticipées, pas redécouvertes). D'abord §2.1.a (comme annoncé : exécuté seulement maintenant
+que le portage Rust de ce domaine est terminé) — `classroom_assignment_common.py::gather_
+classroom_assignment_data` extrait de `timefold_engine/classroom_assignment_adapter.py::_build_
+classroom_assignment_problem` (`_effective_timeslot_and_fields`/`_effective_headcount` déplacées
+telles quelles, déjà génériques), `PreferenceData` RÉUTILISÉE depuis `course_placement_common.py`
+(miroir du fait que Python importe littéralement la même `PlanningPreference` dans les deux
+fichiers réels) — zéro changement de comportement, suite complète toujours verte.
+
+Puis `klepsydrix_solver_core::classroom_assignment::MANAGER` (même motif que COURSE_PLACEMENT, un
+`SolverManager` par domaine — chaque `Schedule` est un type distinct), `config = "classroom_
+assignment_solver_config"`, et `solverforge_engine/classroom_assignment_adapter.py` câblé dans
+`classroom_assignment_solver.py` ET `optimize_pipeline_solver.py` (qui construit son propre
+registre séparé — l'occasion a aussi servi à y ajouter `SOLVERFORGE_COURSE_PLACEMENT`, manquant
+depuis le commit précédent). `ensure_large_stack_rayon_pool` RÉUTILISÉE sans modification (un seul
+pool `rayon` global process-wide, partagé entre les deux domaines).
+
+Différence de conversion notable avec COURSE_PLACEMENT : `timeslot_idx` (`RoomAssignment`/
+`Preference`) n'est PAS un index à traduire ici — ce domaine n'a aucune entité `Timeslot` (voir
+`domain.rs`), c'est un simple entier de corrélation entre les deux facts, donc l'id BDD réel du
+timeslot convient directement. Seul `classroom_idx` (et ce qui s'y réfère : `candidate_classroom_
+idxs`, `FixedRoomBooking.classroom_idx`, `Preference.resource_id` pour une préférence "Classroom")
+a besoin du mapping id<->index, `Schedule::classrooms()` étant la seule collection réellement
+indexée côté Rust pour ce domaine.
+
+Vérifié par 2 tests Rust autonomes (`solve_tests.rs`) et 2 tests d'intégration Python de bout en
+bout sur BDD réelle (groupe de salles résolu + cascade de décrémentation ; capacité insuffisante
+correctement refusée). Suite complète : 1063 tests passent.
+
+Reste : la vérification de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver`
+(dépend de `tokio`, non testée dans cette session — voir §2.3 point 1). Les DEUX domaines ont
+maintenant une vraie résolution SolverForge câblée (toujours derrière `SOLVER_ENGINE = "timefold"`
+— aucun changement de comportement de production) ; `explain`/`compute_heatmap` restent `None`
+côté SolverForge pour COURSE_PLACEMENT (non implémentés — CLASSROOM_ASSIGNMENT n'en a jamais eu,
+ni côté Timefold).
 
 **Erreur corrigée (budget de résolution figé en dur)** : `Schedule` avait reçu un
 `#[planning_solution(..., solver_toml = "solver.toml")]` avec `seconds_spent_limit = 5` codé en dur

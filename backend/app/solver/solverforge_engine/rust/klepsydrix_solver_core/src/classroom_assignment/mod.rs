@@ -27,3 +27,10 @@ solverforge::planning_model! {
         Classroom, FixedRoomBooking, Preference, RoomAssignment, RoomOptimizationSettings, Schedule,
     };
 }
+
+/// Voir `course_placement::MANAGER` pour la justification complète (même motif, un `SolverManager`
+/// par domaine — chaque domaine a son propre type `Schedule`, donc son propre gestionnaire).
+pub static MANAGER: solverforge::SolverManager<Schedule> = solverforge::SolverManager::new();
+
+#[cfg(test)]
+mod solve_tests;
