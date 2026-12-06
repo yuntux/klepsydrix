@@ -100,6 +100,22 @@ pub struct ResourceConstraint {
     pub min_free_days_per_week: Option<i64>,
     pub max_worked_am_per_week: Option<i64>,
     pub max_worked_pm_per_week: Option<i64>,
+    // Champs ajoutés pour la famille `subject_*` — une ligne `SubjectToSubjectConstraint` (BDD,
+    // `backend/app/models/constraint.py`) devient une `ResourceConstraint` (`resource_type=
+    // "Subject"`, `resource_id=target_subject_a_id`) côté `gather_course_placement_data`
+    // (`backend/app/solver/course_placement_common.py`), exactement comme `Teacher`/`Division`
+    // réutilisent déjà ce même struct — AUCUN nouveau problem fact nécessaire pour cette famille.
+    pub target_subject_b_id: Option<usize>,
+    pub incompatible_same_half_day: bool,
+    pub incompatible_same_day: bool,
+    pub incompatible_two_consecutive_days: bool,
+    pub prevent_consecutive_a_then_b: bool,
+    pub prevent_consecutive_b_then_a: bool,
+    pub weekly_order: String,
+    pub group_course_order: String,
+    pub max_separation: String,
+    pub division_ids: Vec<usize>,
+    pub is_optional: bool,
 }
 
 /// Miroir de la vraie `PlanningDivision` côté Python — nécessaire pour `division_max_pedagogic_
@@ -180,6 +196,9 @@ pub struct Course {
     pub all_division_ids: Vec<usize>,
     pub leaf_classroom_ids: Vec<usize>,
     pub class_part_ids: Vec<usize>,
+    // Nécessaire pour `subject_group_course_order_*` (famille `subject_*`) — miroir exact de
+    // `PlanningCourse.is_full_class` côté Python, jamais consommé avant cette famille.
+    pub is_full_class: bool,
     pub forbid_break_overlap: bool,
     // `f64` côté Python (`pedagogic_weight_total: float`), impossible ici pour la même raison que
     // `Division::max_pedagogic_weight_per_day_x10` ci-dessus (`#[planning_entity]` dérive `Eq` sur

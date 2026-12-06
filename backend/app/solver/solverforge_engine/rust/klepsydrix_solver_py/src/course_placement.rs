@@ -82,6 +82,7 @@ struct PyCourse {
     all_division_ids: Vec<usize>,
     leaf_classroom_ids: Vec<usize>,
     class_part_ids: Vec<usize>,
+    is_full_class: bool,
     forbid_break_overlap: bool,
     original_timeslot_idx: Option<usize>,
     timeslot_idx: Option<usize>,
@@ -110,6 +111,7 @@ impl From<PyCourse> for Course {
             all_division_ids: c.all_division_ids,
             leaf_classroom_ids: c.leaf_classroom_ids,
             class_part_ids: c.class_part_ids,
+            is_full_class: c.is_full_class,
             forbid_break_overlap: c.forbid_break_overlap,
             original_timeslot_idx: c.original_timeslot_idx,
             timeslot_idx: c.timeslot_idx,
@@ -154,6 +156,17 @@ struct PyResourceConstraint {
     min_free_days_per_week: Option<i64>,
     max_worked_am_per_week: Option<i64>,
     max_worked_pm_per_week: Option<i64>,
+    target_subject_b_id: Option<usize>,
+    incompatible_same_half_day: bool,
+    incompatible_same_day: bool,
+    incompatible_two_consecutive_days: bool,
+    prevent_consecutive_a_then_b: bool,
+    prevent_consecutive_b_then_a: bool,
+    weekly_order: String,
+    group_course_order: String,
+    max_separation: String,
+    division_ids: Vec<usize>,
+    is_optional: bool,
 }
 
 impl From<PyResourceConstraint> for ResourceConstraint {
@@ -174,6 +187,17 @@ impl From<PyResourceConstraint> for ResourceConstraint {
             min_free_days_per_week: rc.min_free_days_per_week,
             max_worked_am_per_week: rc.max_worked_am_per_week,
             max_worked_pm_per_week: rc.max_worked_pm_per_week,
+            target_subject_b_id: rc.target_subject_b_id,
+            incompatible_same_half_day: rc.incompatible_same_half_day,
+            incompatible_same_day: rc.incompatible_same_day,
+            incompatible_two_consecutive_days: rc.incompatible_two_consecutive_days,
+            prevent_consecutive_a_then_b: rc.prevent_consecutive_a_then_b,
+            prevent_consecutive_b_then_a: rc.prevent_consecutive_b_then_a,
+            weekly_order: rc.weekly_order,
+            group_course_order: rc.group_course_order,
+            max_separation: rc.max_separation,
+            division_ids: rc.division_ids,
+            is_optional: rc.is_optional,
         }
     }
 }

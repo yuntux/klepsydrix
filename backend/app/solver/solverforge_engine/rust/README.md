@@ -169,12 +169,40 @@ libère tout sans risque, tout se recompile normalement derrière.
   pour toute commande `maturin develop` future de ce portage**, pas seulement en cas d'échec.
   Suite verte à l'exception d'un flake pré-existant et sans rapport (`test_course_to_course_
   constraints`, un vrai solve Timefold/JPype à `SOLVER_TIME_LIMIT_SECONDS=5`, "terminated early
-  with step count" — aucun appel à `klepsydrix_solver_py`).
+  with step count" — aucun appel à `klepsydrix_solver_py`). Confirmé : `subject_*` alimenté depuis
+  `SubjectToSubjectConstraint` (devient une `ResourceConstraintData(resource_type="Subject", id=
+  -rc.id, ...)` dans `gather_course_placement_data`), même struct Rust `ResourceConstraint` que
+  `Teacher`/`Division`, pas de nouveau problem fact.
+  **`subject_*` (16/21 contraintes, portant le total à 56/62)** : `incompatible_same_half_day/
+  same_day/two_consecutive_days` (6, cross-sujet), `prevent_consecutive` (2), `weekly_order` (2),
+  `max_separation_successive_days` (2, même sujet auto-pairé via `rc.resource_id == rc.target_
+  subject_b_id`), `group_course_order_group_before/after` (4, même sujet + nouveau champ `Course::
+  is_full_class`). Nouveau helper `courses_match_rc_divisions`. Même squelette "penta" (5 entités :
+  `c1`/`c2`/`t1`/`t2`/`rc`) que `course_to_course_*`, réutilisant les helpers chronologiques déjà
+  portés — zéro nouveau problem fact, seulement des champs ajoutés à `ResourceConstraint`/`Course`.
+  **Trois lacunes documentées, non portées** : `subject_default_incompatible_same_day` (anti-join
+  `if_not_exists`, qui n'existe que sur `UniConstraintStream` dans ce crate, jamais sur un stream
+  Bi+) ; `subject_group_course_order_group_before_or_after_*`/`_fortnight_*` (4 contraintes, 3
+  `Course`+3 `Timeslot`+1 `ResourceConstraint` = 7 entités, au-delà de l'arité max "penta"=5) ;
+  **`Classroom group capacity`** — découverte en réconciliant le compte 62 via `diff` entre les
+  noms Python (`as_constraint`) et Rust (`named`) : ce n'est PAS une contrainte `subject_*`, elle
+  appartient à la famille des contraintes dures portée il y a plusieurs sessions mais avait été
+  sautée sans être documentée comme un gap — le "~22 restantes" des sessions précédentes
+  additionnait 21 `subject_*` + cette contrainte, jamais 22 `subject_*`. Nécessite un nouveau
+  problem fact `GroupDemand` (jamais porté) et le port de `_cluster_group_capacity_excess`
+  (bin-packing de capacité de salle), traité séparément de `subject_*` (complexité différente).
+  **Bug Python pré-existant, sans rapport avec ce portage** : `subject_weekly_order_*`/`subject_
+  max_separation_successive_days_*` (4 contraintes) comparent des littéraux MAJUSCULES
+  (`"B_BEFORE_A"`/`"SUCCESSIVE_DAYS"`) alors que `WeeklyOrderEnum`/`MaxSeparationEnum`
+  (`backend/app/models/constraint.py`) valent en réalité `"b_before_a"`/`"successive_days"` —
+  ces 4 contraintes ne se déclenchent donc JAMAIS pour une vraie ligne BDD. Le port Rust reproduit
+  ce bug à l'identique (fidélité à l'oracle) ; les tests différentiels vérifient séparément ce
+  non-déclenchement ET, sans comparaison à l'oracle, que la logique portée correspond au texte
+  source si on lui passe le littéral exact (voir `test_subject_weekly_order_mandatory_matches_
+  rust_port`, `test_solver.py`) — signalement séparé à prévoir côté produit, hors périmètre ici.
 - ⏳ Tout le reste de `course_placement/domain.rs` et `constraints.rs` — **62 contraintes réelles au
-  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié), ~22 restantes :
-  les contraintes `subject_*` (même logique chronologique, mêmes helpers déjà portés ci-dessus),
-  dépendent de `SubjectToSubjectConstraint` (PAS `ResourceConstraint`, détail pas encore vérifié
-  en profondeur), pas encore abordées.
+  total** dans `constraints.py` (`grep -c "as_constraint("`, chiffre vérifié), ~6 restantes, toutes
+  documentées ci-dessus (1 anti-join, 4 arité-7, 1 `Classroom group capacity`).
 - ⏳ `classroom_assignment/domain.rs`/`constraints.rs` (`room_constraints.py`) — démarre seulement
   une fois COURSE_PLACEMENT intégralement validé en Rust.
 - ⏳ `solverforge_engine/course_placement_adapter.py`/`classroom_assignment_adapter.py` (le code

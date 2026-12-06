@@ -27,6 +27,18 @@ solverforge::planning_model! {
         teacher_max_hours_per_am, teacher_max_hours_per_day, teacher_max_hours_per_pm,
         teacher_max_presence_days, teacher_max_worked_am, teacher_max_worked_pm,
         teacher_min_free_days, teacher_only_one_half_day_per_day, teacher_time_efficiency,
+        subject_group_course_order_group_after_mandatory,
+        subject_group_course_order_group_after_optional,
+        subject_group_course_order_group_before_mandatory,
+        subject_group_course_order_group_before_optional,
+        subject_incompatible_same_day_mandatory, subject_incompatible_same_day_optional,
+        subject_incompatible_same_half_day_mandatory, subject_incompatible_same_half_day_optional,
+        subject_incompatible_two_consecutive_days_mandatory,
+        subject_incompatible_two_consecutive_days_optional,
+        subject_max_separation_successive_days_mandatory,
+        subject_max_separation_successive_days_optional, subject_prevent_consecutive_mandatory,
+        subject_prevent_consecutive_optional, subject_weekly_order_mandatory,
+        subject_weekly_order_optional,
         weeks_overlap,
     };
     pub use domain::{

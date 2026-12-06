@@ -1161,14 +1161,65 @@ d'échec, pour éviter que ce risque ne se reproduise à chaque famille.
 Suite verte à l'exception d'un flake pré-existant et sans rapport (`test_course_to_course_
 constraints`, un VRAI solve Timefold/JPype avec `SOLVER_TIME_LIMIT_SECONDS=5`, "terminated early
 with step count" — jamais touché par ce portage, aucun appel à `klepsydrix_solver_py`). **40/62
-contraintes réelles portées**, ~22 restantes : `subject_*` (même logique chronologique, mêmes
-helpers déjà portés ci-dessus, dépend de `SubjectToSubjectConstraint`, PAS `ResourceConstraint`
-contrairement à ce qu'une lecture rapide de `constraints.py` pourrait suggérer — `resource_type
-="Subject"` sur `PlanningResourceConstraint` est en réalité alimenté depuis cette table séparée par
-l'adaptateur, pas encore vérifié en détail).
+contraintes réelles portées** à ce stade. `subject_*` confirmé alimenté depuis
+`SubjectToSubjectConstraint` (PAS `ResourceConstraint` directement) : une ligne `SubjectToSubject
+Constraint` devient une `ResourceConstraintData(resource_type="Subject", resource_id=rc.target_
+subject_a_id, id=-rc.id, ...)` dans `gather_course_placement_data` (`backend/app/solver/
+course_placement_common.py`), PUIS une vraie `PlanningResourceConstraint` — même struct Rust
+`ResourceConstraint` déjà utilisé pour `Teacher`/`Division`, pas de nouveau problem fact.
 
-Reste donc, pour COURSE_PLACEMENT : ~22 contraintes réelles (`subject_*`, logique chronologique,
-pas encore abordées — mêmes helpers déjà portés). Reste aussi, toujours pas démarré : tout
+**`subject_*` (16/21 contraintes portées ce cycle, portant le total à 56/62)** — famille
+`incompatible_same_half_day/same_day/two_consecutive_days` (6, cross-sujet), `prevent_consecutive`
+(2), `weekly_order` (2), `max_separation_successive_days` (2, même sujet auto-pairé), `group_
+course_order_group_before/after` (4, même sujet + `Course.is_full_class`, nouveau champ). Nouveau
+helper `courses_match_rc_divisions` (miroir `_courses_match_rc_divisions`, division vide = toutes
+classes). Toutes utilisent le même squelette "penta" (5 entités : `c1`/`c2`/`t1`/`t2`/`rc`) déjà
+établi par `course_to_course_*`, en réutilisant les helpers chronologiques déjà portés
+(`is_not_chronologically_before`/`are_consecutive`/`share_reference_period`) — zéro nouveau
+problem fact, seulement des champs ajoutés à `ResourceConstraint`/`Course` existants.
+
+**Trois lacunes explicitement DOCUMENTÉES, pas portées, découvertes/reconfirmées ce cycle** (voir
+aussi `rust/README.md`) :
+- `subject_default_incompatible_same_day` — nécessite un VRAI anti-join (`if_not_exists`) après une
+  jointure à 2 entités ; `if_exists`/`if_not_exists` n'existe QUE sur `UniConstraintStream` (1
+  entité) dans `solverforge-scoring` 0.32.0.
+- `subject_group_course_order_group_before_or_after_{mandatory,optional}` et leur variante
+  `_fortnight` (4 contraintes) — nécessitent 3 `Course` + leurs 3 `Timeslot` + 1 `ResourceConstraint`
+  = 7 entités jointes simultanément ; arité maximale du crate = 5 ("penta"), dépassée de 2.
+- **`Classroom group capacity`** (découverte en reconciliant le compte 62 vs les noms portés via
+  `diff` entre `grep .as_constraint(` Python et `grep .named(` Rust) — PAS une contrainte
+  `subject_*` : elle appartient à la famille des contraintes "dures" portées il y a plusieurs
+  sessions (juste après `group_link_conflict`/`division_conflict` dans `define_constraints`), mais
+  avait été oubliée/sautée sans jamais être documentée comme un gap explicite — le compte "~22
+  restantes" des sessions précédentes additionnait en réalité 21 `subject_*` + cette contrainte,
+  jamais 22 `subject_*`. Nécessite un nouveau problem fact `GroupDemand` (jamais porté, famille
+  salles/`leaf_classroom_ids`, plan salles §2.2) et le port du helper Python `_cluster_group_
+  capacity_excess` (logique de bin-packing sur la capacité de salle d'un groupe), plus `Constraint
+  Collectors.to_list()` (nouveau côté Rust, probablement équivalent à `collect_vec`) — complexité et
+  dépendances très différentes de `subject_*`, traitée séparément plutôt que mélangée ici.
+
+**Découverte Python pré-existante, SANS RAPPORT avec ce portage (bug dans `constraints.py` lui-même,
+PAS dans le port Rust)** : `subject_weekly_order_*` et `subject_max_separation_successive_days_*`
+(4 contraintes) comparent `rc.weekly_order == "B_BEFORE_A"` / `rc.max_separation ==
+"SUCCESSIVE_DAYS"` (littéraux MAJUSCULES) — mais `WeeklyOrderEnum.B_BEFORE_A`/`MaxSeparationEnum.
+SUCCESSIVE_DAYS` (`backend/app/models/constraint.py`) valent respectivement `"b_before_a"`/
+`"successive_days"` (MINUSCULES). Ces 4 contraintes ne se déclenchent donc JAMAIS pour une vraie
+ligne `SubjectToSubjectConstraint` en base — confirmé en écrivant les tests différentiels
+(`python_hard`/`python_soft` valent `0` même pour un scénario qui violerait la règle si la casse
+correspondait). Le port Rust REPRODUIT ce bug à l'identique (même littéral que le texte source
+Python) : diverger ici en "corrigeant" la casse romprait la fidélité à l'oracle. Les tests
+(`test_subject_weekly_order_*`/`test_subject_max_separation_successive_days_*_matches_rust_port`,
+`backend/tests/test_solver.py`) vérifient donc DEUX choses séparément : (1) contre l'oracle réel,
+que Rust reste bien aussi silencieux que Python (`(0, 0)`) ; (2) sans comparaison à l'oracle
+(chemin inatteignable depuis une vraie ligne BDD), que la logique Rust portée elle-même correspond
+au texte source si on lui passe le littéral exact que `constraints.py` compare. **Ce bug Python
+mériterait un signalement séparé à l'équipe produit** (hors périmètre de ce portage, qui ne fait
+que mirrorer `constraints.py` tel quel) — `weekly_order`/`max_separation` sont des réglages exposés
+dans l'UI (`backend/app/models/constraint.py`, labels "Ordre hebdomadaire (A/B)"/"Espacement
+maximum") qui, en l'état, n'ont AUCUN effet sur le solveur réel.
+
+Reste donc, pour COURSE_PLACEMENT : ~6 contraintes réelles non portées, toutes documentées
+ci-dessus (1 anti-join, 4 arité-7, 1 `Classroom group capacity`). Reste aussi, toujours pas démarré :
 `classroom_assignment/` (dépend de COURSE_PLACEMENT terminé), §2.1.b (les adaptateurs
 `solverforge_engine/*.py` avec un vrai `build_problem`/`run_solve` — `score_course_placement` n'est
 qu'une fonction de scoring ad hoc pour la vérification, pas l'adaptateur réel), et la vérification
