@@ -1722,6 +1722,176 @@ du réel) :
 
 ---
 
+## Phase 5 — Branchement du moteur WASM dans l'IHM
+
+**Ce que cette phase couvre, et ce qu'elle ne couvre pas** : les Phases 0 à 4 répondent à la
+question « quel moteur calcule, côté serveur ? » (Timefold vs SolverForge, §0). Cette phase répond
+à une question orthogonale : « où le calcul s'exécute-t-il ? » (serveur vs navigateur) — exactement
+le « paradigme 6 — WebAssembly navigateur » déjà esquissé dans
+`idees_optimisation_multi_etablissement.md` §3/§4.2/§5, mais écrit à l'époque pour un portage
+Java/GraalVM Web Image de Timefold. La vérification wasm32 du §2.3 (ce même crate `solverforge`,
+en Rust, compile pour `wasm32-unknown-unknown`) rend ce paradigme concrètement atteignable pour la
+première fois sans portage de langage — `klepsydrix_solver_core` est déjà le même code que celui
+qui tourne côté serveur, il ne reste qu'à l'exposer au navigateur. Cette phase ne redécide donc pas
+le paradigme 6, elle le reprend à son compte côté Rust/wasm-bindgen à la place de Java/GraalVM, et
+le détaille jusqu'au niveau endpoint/IHM. **Préalable explicite** : cette phase ne peut démarrer en
+implémentation réelle qu'une fois le point ouvert du §2.3 (le comportement de `SolverManager` /
+`rayon::spawn` sous wasm32 au runtime, pas seulement à la compilation) effectivement levé — voir
+§5.5. Les sections 5.1 à 5.4 ci-dessous peuvent en revanche être tranchées et préparées dès
+maintenant, car elles ne dépendent pas de ce point.
+
+### 5.1 Qui décide « serveur » vs « navigateur » ? (point ouvert)
+
+Quatre granularités sont possibles pour ce réglage, pas nécessairement exclusives :
+
+| Granularité | Où | Avantage | Inconvénient |
+|---|---|---|---|
+| **Bouton IHM** (par action) | Composant Vue (ex. bascule près du bouton « Générer ») | Contrôle fin, utile pour comparer/déboguer les deux chemins | Un utilisateur non technique n'a aucune base pour choisir ; expose une distinction d'implémentation interne dans l'UI |
+| **Paramétrage utilisateur** | `User` ou préférence de session | Chacun choisit selon sa machine (un poste peu puissant peut préférer le serveur) | Incohérent si plusieurs utilisateurs collaborent sur le même établissement en même temps (cache local différent par utilisateur, §5.4) |
+| **Par établissement/BDD** | `Settings`/config scopée école (comme `SOLVER_ENGINE`-côté-serveur, mais pour un autre axe) | Cohérent pour tous les utilisateurs d'un même établissement ; un établissement avec des postes anciens peut désactiver le wasm pour tous | Granularité inutilement fine si la vraie contrainte est l'infra (ex. wasm pas encore stable en prod) |
+| **Système** (feature flag global, type variable d'environnement comme `SOLVER_ENGINE` aujourd'hui, §0) | Config serveur, un seul réglage pour tout le déploiement | Le plus simple à opérer ; cohérent avec le mécanisme déjà en place pour le choix timefold/solverforge | Aucune granularité — tout ou rien pour tous les établissements |
+
+**Précédent déjà posé** (`idees_optimisation_multi_etablissement.md` §4.1/§4.2, paradigmes 5 et 6
+tous les deux) : « *Intégrer aux paramètres globaux de l'application un choix entre "calcul
+serveur" et "calcul [local]"* » — c'est-à-dire la troisième ou quatrième ligne du tableau
+ci-dessus (réglage backend, pas un bouton IHM par action), pas tranché à l'époque entre « par
+établissement » et « système ». **Recommandation** : scinder la décision en deux étages plutôt que
+choisir une seule granularité :
+1. Un **feature flag système** qui conditionne si le wasm est seulement *disponible* dans ce
+   déploiement (le module existe, est servi, est compatible avec le navigateur du client) — un
+   simple interrupteur côté infra, dans le même esprit que `SOLVER_ENGINE` (§0), pas une décision
+   produit.
+2. Si disponible, un **réglage par établissement** (pas par utilisateur individuel) pour décider
+   si CET établissement l'utilise — cohérent avec le fait que plusieurs utilisateurs d'un même
+   établissement partagent le même état d'EDT et doivent voir le même comportement, et aligné sur
+   le précédent `idees_optimisation_multi_etablissement.md`.
+Le bouton IHM par action reste utile, mais comme outil de **diagnostic/comparaison** (réservé à un
+rôle admin, pour mesurer/déboguer les deux chemins côte à côte, cf. §3.1 sur ce même principe « à
+budget égal ») plutôt que comme réglage destiné à l'utilisateur final. **Reste un point ouvert** :
+l'arbitrage final (établissement vs système seul) est une décision produit, pas uniquement
+technique — à valider avant l'implémentation, pas verrouillée par ce plan.
+
+### 5.2 Frontière JSON identique serveur/navigateur
+
+Aujourd'hui, les deux adaptateurs réels (§2.1.b) — `course_placement_adapter.py` et
+`classroom_assignment_adapter.py` — construisent leurs dataclasses
+`SolverForgeCoursePlacementProblem`/`SolverForgeClassroomAssignmentProblem` et les passent au
+binding PyO3 par mapping direct d'attributs ; **aucune sérialisation JSON n'existe nulle part
+dans ce chemin**. Pour qu'un navigateur construise le même problème, il faut une représentation
+JSON qui soit la SEULE source de vérité des deux côtés — pas deux implémentations maintenues en
+parallèle (le risque de divergence serait permanent et silencieux : un problème construit
+légèrement différemment selon qu'on calcule côté serveur ou côté navigateur donnerait des résultats
+incohérents sans qu'aucun test ne le détecte, sauf comparaison explicite).
+
+- **Côté Rust** : aucune struct de `klepsydrix_solver_core::domain` ne dérive aujourd'hui
+  `serde::Serialize`/`Deserialize` (le crate n'a pas de dépendance `serde` du tout, cf. commentaire
+  du `Cargo.toml` — « sera ajoutée quand `domain.rs` aura un contenu réel à sérialiser »). C'est le
+  prérequis technique de cette section : ajouter `serde` en dépendance du cœur (toujours zéro
+  dépendance OS/PyO3/wasm-bindgen, §2.3) et dériver `Serialize`/`Deserialize` sur les structs de
+  domaine — **une seule fois**, réutilisée par les deux adaptateurs PyO3 (server) et par le futur
+  crate `klepsydrix_solver_wasm` (navigateur), au lieu d'un mapping PyO3 d'un côté et d'un JSON
+  manuel de l'autre.
+- **Nouveaux endpoints GET** (un par domaine, miroir des POST `/api/timetable/course-placement` et
+  `/api/timetable/classroom-assignment` existants, §3 — mêmes droits `_require_course_access`,
+  lecture donc `perm_read`) qui exposent ce JSON : construisent la dataclass Python existante
+  (réutilisant `build_problem`, aucune nouvelle logique de collecte) puis la sérialisent — à
+  valider : sérialiser la dataclass Python directement (rapide, mais sa forme peut diverger
+  silencieusement de la forme Rust si les deux évoluent séparément) vs. faire transiter la
+  construction par un unique schéma Pydantic/JSON Schema généré depuis les mêmes types Rust
+  (`serde` → JSON Schema via un crate comme `schemars`), plus robuste mais plus de plomberie. Pas
+  trancher avant d'avoir un besoin réel qui force la main (heatmap, §5.4, suffit pour commencer).
+- **Risque explicitement nommé** : sans un mécanisme qui échoue bruyamment (test de contrat, pas
+  seulement une convention documentée) quand la forme JSON et la forme Rust divergent, cette
+  frontière peut dériver sans que personne ne le remarque avant un bug de production difficile à
+  diagnostiquer — à couvrir par un test dès que ce chemin existe, pas une fois qu'il casse.
+
+### 5.3 Endpoint de réception du résultat (write-back)
+
+Un nouveau **POST** par domaine (mêmes droits `perm_write` que les POST existants, §3) qui reçoit
+le résultat calculé côté navigateur et le persiste — réutilisant directement les fonctions
+`write_back` déjà écrites pour le chemin serveur (`engine_protocol.py::SolverEngine.write_back`,
+déjà implémentées dans les deux adaptateurs SolverForge, §2.1.b), pas une nouvelle logique
+d'écriture : le write-back ne sait pas d'où vient la solution qu'il persiste.
+
+- **Point ouvert** : la forme du JSON reçu doit-elle exposer l'espace d'index interne Rust
+  (`timeslot_idx`, `week_type_choice_idx`, etc. — rappel du §2.1.b/CLASSROOM_ASSIGNMENT :
+  `timeslot_idx` n'est PAS un simple index malgré son nom) ou toujours des identifiants réels de
+  BDD ? **Recommandation** : toujours des ids réels dans le contrat JSON exposé au navigateur — la
+  traduction index-interne ↔ id-BDD reste un détail d'implémentation du binding (PyO3 aujourd'hui,
+  wasm-bindgen demain), au même titre que pour le chemin serveur actuel ; l'exposer au frontend
+  romprait l'encapsulation pour un gain nul côté IHM, et lierait le contrat JSON à un détail
+  d'implémentation Rust qui peut changer.
+- Le navigateur ne doit jamais écrire en base directement (pas d'accès BDD depuis le wasm, par
+  construction) — ce POST est le seul chemin d'écriture, exactement comme le serveur aujourd'hui
+  écrit via `_run_job`/`write_back` après une résolution serveur.
+
+### 5.4 Cas particulier : heatmap interactive, calcul local (recommandé en premier)
+
+La heatmap (`GET /api/timetable/courses/{course_id}/heatmap`, gérée par
+`calculate_course_heatmap`/`HeatmapEvaluator.calculateIsofunctionalHeatmap`, cf. docstring de
+`course_placement_adapter.py`) est, par nature, déjà le candidat le plus simple : c'est un scoring
+synchrone répété sur chaque créneau candidat pour un cours, **pas** un `solver.solve()` complet —
+elle contourne même aujourd'hui `_SOLVE_SEMAPHORE` côté serveur précisément parce qu'elle est bon
+marché. C'est exactement le cas d'usage déjà identifié dans
+`idees_optimisation_multi_etablissement.md` §5 : « *le résultat doit être quasi-instantané → le
+navigateur construit le dictionnaire du problème à partir de son store local* ».
+
+- **Principe** : au lieu d'un appel serveur à chaque clic sur un cours, le navigateur récupère le
+  JSON du problème une fois (§5.2, au chargement de l'écran d'EDT ou à l'invalidation du cache) et
+  appelle localement, en wasm, l'équivalent de `analyze()`/scoring synchrone (§2.3 — la façade
+  `solverforge` expose `Analyzable`, pas encore vérifiée utilisable isolément mais c'est
+  exactement le besoin ici) pour chaque candidat, sans aucun aller-retour réseau supplémentaire.
+- **Pourquoi ce cas en premier** : il n'a besoin que du scoring synchrone (`analyze()`-style),
+  jamais de `SolverManager`/`rayon::spawn` — il **sidestep entièrement** le point ouvert du §2.3
+  (le risque documenté ne concerne que les jobs soumis en tâche de fond, pas un appel synchrone
+  direct). C'est donc la seule partie de cette Phase 5 qui ne dépend PAS de la levée du §5.5 —
+  implémentable et mesurable dès que §5.1/§5.2 sont en place.
+- **Risque identifié, pas résolu ici** : fraîcheur du cache local (le store en mémoire du
+  navigateur peut être légèrement périmé par rapport à la BDD si un autre utilisateur modifie
+  l'EDT en même temps) — même risque que celui déjà noté dans
+  `idees_optimisation_multi_etablissement.md` §5 (« *petit risque que la donnée en cache ne soit
+  pas la plus fraîche* »), assumé pour ce cas d'usage (la heatmap est indicative, pas une action
+  d'écriture), pas à résoudre par un mécanisme de synchronisation temps réel qui serait hors de
+  proportion avec le besoin.
+- Mesure à produire une fois implémenté, même esprit que §3.1 : gain de temps de réponse bout en
+  bout heatmap serveur vs. heatmap locale wasm, pas une impression qualitative.
+
+### 5.5 Progression et annulation en mode WASM — solve complet (point ouvert, bloquant)
+
+Un vrai solve complet dans le navigateur (par opposition au scoring synchrone du §5.4) a besoin
+d'un équivalent navigateur de `on_progress`/`on_started` (consommés aujourd'hui par `SolverState`,
+côté serveur) et d'un mécanisme d'annulation (`SolverState.stop_solving`, `POST
+/api/timetable/stop`) — mais la question préalable, posée et documentée en §2.3 sans réponse
+empirique, reste : **`SolverManager::submit` (qui repose sur `rayon::spawn` non bloquant) a-t-il
+une chance de s'exécuter du tout sous `wasm32-unknown-unknown`, où le pool global `rayon` retombe
+en mode mono-thread d'après la documentation de `rayon-core` elle-même ?** Cette phase ne peut pas
+trancher ce point sans un test réel (`wasm-bindgen-test`, navigateur ou Node — jamais exécuté à ce
+jour, cf. §2.3) — tant qu'il n'est pas levé empiriquement, tout solve complet en wasm reste
+bloqué, pas seulement risqué.
+
+Deux pistes pour le lever ou le contourner, aucune choisie ni vérifiée :
+- **Vérifier empiriquement** si un appel bloquant (`join`/`broadcast`, au sens de la documentation
+  `rayon-core` citée en §2.3) peut être inséré du côté appelant pour donner l'« ouverture »
+  nécessaire au job soumis par `rayon::spawn` — si c'est le cas, `SolverManager` reste utilisable
+  tel quel en wasm, moyennant ce détail d'intégration côté binding `klepsydrix_solver_wasm`.
+- **Contourner `SolverManager` entièrement** : la façade `solverforge` ré-exporte des primitives de
+  plus bas niveau — `local_search`, `Search`, `SearchContext` — potentiellement une façon
+  synchrone de lancer construction + recherche locale directement, sans jamais passer par
+  `rayon::spawn`/un thread de fond. Non vérifié utilisable en l'état (cf. §2.3, « noté, pas encore
+  vérifié ») — à investiguer avant d'écrire du code `klepsydrix_solver_wasm` réel pour ce cas.
+- **Alternative plus lourde, non recommandée en premier** : `wasm-bindgen-rayon`, qui donne du vrai
+  multi-threading rayon en navigateur via des Web Workers + `SharedArrayBuffer` — nécessite des
+  en-têtes HTTP `COOP`/`COEP` spécifiques sur le serveur qui sert la page (changement
+  d'infrastructure, pas seulement de code). À envisager seulement si les deux pistes ci-dessus
+  échouent, pas comme premier choix.
+
+En attendant la levée de ce point, le périmètre immédiatement livrable de cette Phase 5 est
+`§5.1`–`§5.4` — un solve complet en wasm (placement automatique, attribution des salles) reste au
+statut « non tranché », au même titre que les paradigmes 3/4 de
+`idees_optimisation_multi_etablissement.md` §3.
+
+---
+
 ## Annexe — Récapitulatif des décisions tranchées
 
 1. **Renommage des points d'entrée (`solver.py`/`room_solver.py`/`teacher_assignment.py`)** →
