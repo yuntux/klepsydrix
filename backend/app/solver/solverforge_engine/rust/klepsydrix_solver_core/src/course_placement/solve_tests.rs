@@ -246,3 +246,56 @@ fn solve_resolves_an_unconflicted_quinzaine_course_without_crashing() {
         resolved.week_type()
     );
 }
+
+/// **DIAGNOSTIC** (plan_migration_multi_solver.md §3.1) — même motif que l'homologue
+/// `classroom_assignment::solve_tests::solve_stops_early_on_unimproved_time_limit_instead_of_
+/// running_the_full_budget`, mais pour COURSE_PLACEMENT, qui a DEUX variables scalaires
+/// (`timeslot_idx` puis `week_type_choice_idx`) — voir le commentaire de `domain.rs::
+/// course_placement_solver_config` pour le détail du correctif (deux phases de construction
+/// explicitement ciblées, au lieu d'une seule implicite). Un seul cours déjà trivialement
+/// résolvable (aucun conflit, `week_type_range` à une seule valeur donc rien à choisir sur cette
+/// variable) : le score plafonne dès la construction, la résolution doit donc s'arrêter bien avant
+/// le budget complet grâce à `unimproved_spent_limit_seconds`.
+#[test]
+fn solve_stops_early_on_unimproved_time_limit_for_course_placement() {
+    crate::ensure_large_stack_rayon_pool();
+    let schedule = Schedule {
+        timeslots: vec![minimal_timeslot(0, 1, 480), minimal_timeslot(1, 2, 480)],
+        preferences: vec![],
+        class_part_links: vec![],
+        teachers: vec![],
+        divisions: vec![],
+        resource_constraints: vec![],
+        course_to_course_constraints: vec![],
+        group_demands: vec![],
+        courses: vec![minimal_course(1, None)],
+        spent_limit_seconds: 20,
+        best_score_feasible: false,
+        unimproved_spent_limit_seconds: Some(1),
+        score: None,
+    };
+
+    let start = std::time::Instant::now();
+    let (job_id, mut receiver) = MANAGER.solve(schedule).expect("le job de résolution devrait démarrer");
+    let solution = loop {
+        match receiver.blocking_recv().expect("le solveur devrait émettre un événement terminal") {
+            SolverEvent::Completed { solution, .. } => break solution,
+            SolverEvent::Failed { error, .. } => panic!("la résolution a échoué : {error}"),
+            _ => continue,
+        }
+    };
+    let elapsed = start.elapsed();
+    MANAGER.delete(job_id).expect("un job terminal devrait pouvoir être supprimé");
+
+    assert_eq!(solution.score.expect("la solution finale devrait être scorée").hard(), 0);
+    assert!(
+        solution.courses[0].timeslot_idx.is_some(),
+        "les deux phases de construction explicitement ciblées devraient quand même placer le cours"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "unimproved_spent_limit_seconds=1 aurait dû arrêter la résolution bien avant le budget \
+         de 20s (régression : les phases explicites de course_placement_solver_config n'honorent \
+         plus cette limite) — temps mesuré : {elapsed:?}"
+    );
+}

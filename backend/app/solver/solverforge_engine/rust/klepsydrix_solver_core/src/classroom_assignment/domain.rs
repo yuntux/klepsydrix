@@ -198,12 +198,12 @@ pub struct Schedule {
 /// spent_limit_seconds=1` n'avait AUCUN effet, budget complet toujours consommé). SEULE façon de
 /// l'honorer : un `TerminationConfig` posé explicitement sur la phase (`LocalSearchConfig.
 /// termination`), ce qui exige de sortir du profil "model-aware" implicite pour CETTE phase.
-/// Risque mesuré SANS INCIDENT ici (contrairement à `course_placement`, qui a DEUX variables
-/// scalaires et où remplacer le profil par défaut avait dégradé la convergence, voir plus haut
-/// dans ce fichier-plan) : CLASSROOM_ASSIGNMENT n'a qu'UNE seule variable scalaire
+/// Risque mesuré SANS INCIDENT ici : CLASSROOM_ASSIGNMENT n'a qu'UNE seule variable scalaire
 /// (`RoomAssignment::classroom_idx`), donc une construction explicite à une seule étape
 /// (`ConstructionHeuristicConfig::default()`) reproduit fidèlement ce que ferait le profil par
-/// défaut — aucune structuration par-variable à perdre.
+/// défaut — aucune structuration par-variable à perdre. `course_placement_solver_config` applique
+/// le même correctif pour COURSE_PLACEMENT (deux variables scalaires, donc deux étapes explicites
+/// ciblées au lieu d'une) — voir son commentaire pour le détail de ce cas, plus délicat.
 fn classroom_assignment_solver_config(solution: &Schedule, mut config: SolverConfig) -> SolverConfig {
     config.termination = Some(solverforge::config::TerminationConfig {
         seconds_spent_limit: Some(solution.spent_limit_seconds),

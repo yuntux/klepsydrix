@@ -1760,8 +1760,8 @@ incomplet de leur API côté `klepsydrix_solver_core`)** :
   **Plus bloquant pour la bascule de `SOLVER_ENGINE` vers "solverforge" en COURSE_PLACEMENT.**
 
 **Correctif appliqué et vérifié — `unimproved_spent_limit_seconds` jamais honoré par SolverForge
-sur CLASSROOM_ASSIGNMENT (ni, par le même mécanisme, sur COURSE_PLACEMENT — voir portée ci-dessous)**
-: la question posée par l'écart "SolverForge va au bout du budget" ci-dessus (voir ancienne version
+sur CLASSROOM_ASSIGNMENT (ni, par le même mécanisme, sur COURSE_PLACEMENT — corrigé aussi, voir
+ci-dessous)** : la question posée par l'écart "SolverForge va au bout du budget" ci-dessus (voir ancienne version
 de cette note) a été creusée — PAS "le score continue de s'améliorer" comme supposé initialement,
 confirmé par un test extrême (`unimproved_spent_limit_seconds=1` au lieu de 10) : budget TOUJOURS
 consommé en entier, 15.05s, zéro effet.
@@ -1783,27 +1783,41 @@ AUCUN domaine. Seule façon de l'honorer : sortir du profil "model-aware" implic
 portant `termination.unimproved_seconds_spent_limit`) UNIQUEMENT quand `unimproved_spent_limit_
 seconds` est renseigné — `config.termination` (niveau solveur) garde `seconds_spent_limit`/
 `best_score_limit`, les deux consultés correctement au niveau solveur (vérifié indépendamment,
-rien à voir avec ce bug). Risque de régression de convergence jugé nul ici (contrairement à
-COURSE_PLACEMENT, voir portée ci-dessous) : CLASSROOM_ASSIGNMENT n'a qu'UNE seule variable
-scalaire (`RoomAssignment::classroom_idx`), donc une construction explicite à une seule étape
-reproduit fidèlement ce que ferait le profil par défaut — aucune structuration par-variable à
-perdre (contrairement au correctif rejeté pour COURSE_PLACEMENT, §3.1 plus haut, où DEUX variables
-scalaires rendaient cette perte de structuration coûteuse). Nouveau test Rust dédié
-(`classroom_assignment::solve_tests::solve_stops_early_on_unimproved_time_limit_instead_of_
-running_the_full_budget`, mesure le temps écoulé) + ré-exécution du test extrême : `unimproved_
-spent_limit_seconds=1` arrête désormais la résolution en ~1s au lieu de 15s pleines.
+rien à voir avec ce bug). Risque de régression de convergence jugé nul ici : CLASSROOM_ASSIGNMENT
+n'a qu'UNE seule variable scalaire (`RoomAssignment::classroom_idx`), donc une construction
+explicite à une seule étape reproduit fidèlement ce que ferait le profil par défaut — aucune
+structuration par-variable à perdre. Nouveau test Rust dédié (`classroom_assignment::solve_tests::
+solve_stops_early_on_unimproved_time_limit_instead_of_running_the_full_budget`, mesure le temps
+écoulé) + ré-exécution du test extrême : `unimproved_spent_limit_seconds=1` arrête désormais la
+résolution en ~1s au lieu de 15s pleines.
 
-**Portée — PAS corrigé pour COURSE_PLACEMENT** : `unimproved_spent_limit_seconds` y est utilisé
+**Corrigé aussi pour COURSE_PLACEMENT** (`course_placement_solver_config`, domain.rs) : utilisé
 UNIQUEMENT par `optimize_pipeline_solver.py` (étape "Optimiser" 4a, `best_score_feasible=False`) —
-jamais par `start_course_placement_async`/"Générer" (`best_score_feasible=True` seul). Le même
-correctif y exigerait de reproduire fidèlement la construction PAR VARIABLE à deux étapes
-(`timeslot_idx` puis `week_type_choice_idx`, ordre et `VariableTargetConfig` précis du profil par
-défaut, `runtime/compiler/defaults/stages.rs::scalar_first_fit_config` — `pub(crate)`, donc
-invisible depuis `klepsydrix_solver_core`, à répliquer à l'aveugle) plutôt qu'une seule étape
-combinée — exactement la perte de structuration déjà identifiée comme cause de la régression du
-correctif rejeté plus haut. Pas tenté sans mesure préalable comparable à celle déjà faite pour
-`best_score_feasible` : documenté ici comme limitation connue, pas une note cosmétique, à traiter
-si l'étape "Optimiser" bascule un jour vers `SOLVER_ENGINE="solverforge"`.
+jamais par `start_course_placement_async`/"Générer" (`best_score_feasible=True` seul, donc
+`config.phases` y reste vide, chemin inchangé). Contrairement à CLASSROOM_ASSIGNMENT,
+COURSE_PLACEMENT a DEUX variables scalaires (`timeslot_idx` puis `week_type_choice_idx`) que le
+profil par défaut résout en DEUX étapes `ScalarFirstFit` séparées — une construction explicite à
+une seule étape combinée avait déjà, plus haut dans cette session, mesuré une régression de
+convergence (les deux variables résolues ensemble par cours plutôt qu'en deux passes successives
+sur tous les cours). Correctif : reproduire fidèlement les DEUX étapes séparées, chacune
+explicitement CIBLÉE sur sa variable (`ConstructionHeuristicConfig.target =
+VariableTargetConfig{entity_class: None, variable_name: Some("timeslot_idx"/"week_type_choice_
+idx")}` — `entity_class: None` suffit, `variable_name` seul désambiguïse déjà, sans dépendre du nom
+de classe interne que `#[planning_entity]` donne à `Course`), dans le MÊME ordre que le profil par
+défaut (confirmé par lecture de `defaults.rs::compile_default_runtime_bindings` : `model.
+variables()` suit l'ordre de déclaration des champs du struct), puis une phase de recherche locale
+explicite portant `unimproved_seconds_spent_limit` — même motif que CLASSROOM_ASSIGNMENT.
+
+Validé par trois garde-fous : (1) nouveau test Rust dédié (`course_placement::solve_tests::
+solve_stops_early_on_unimproved_time_limit_for_course_placement`, même motif que l'homologue
+CLASSROOM_ASSIGNMENT) ; (2) suite Rust complète (8 tests) + suite Python complète (1063 tests) au
+vert ; (3) script de comparaison qualité dédié (`verify_unimproved_course_placement_quality.py`,
+scratchpad, 25 cours/8 profs, budgets 10s/20s, 3 seeds chacun) comparant TROIS scénarios sur le
+même jeu : profil implicite (`unimproved=None`, chemin inchangé), profil explicite à budget plein
+(`unimproved` fixé bien au-dessus du budget pour ne jamais se déclencher, isolant l'effet de la
+restructuration seule) et arrêt anticipé réel (`unimproved=1`) — **soft moyen strictement
+identique (17.0) dans les trois cas, aux deux budgets** : aucune régression de qualité détectée, et
+l'arrêt anticipé réel s'est déclenché en ~1.3-1.4s au lieu du budget complet.
 
 **Résultats** (jeu par défaut : 8 profs, 25 cours, 6 salles, budget 15s, 3 répétitions — ordres de
 grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) —

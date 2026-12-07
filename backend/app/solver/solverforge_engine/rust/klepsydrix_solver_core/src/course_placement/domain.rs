@@ -347,14 +347,63 @@ pub struct Schedule {
 /// d'arrêt (`scope_termination.rs::inphase_best_score_limit_reached`, `best >= target`) compare
 /// `HardSoftScore` lexicographiquement (hard d'abord) — `best.hard >= 0` suffit alors à satisfaire
 /// la cible dès que le hard atteint 0, quel que soit le soft (toujours `>= i64::MIN`).
+///
+/// `unimproved_spent_limit_seconds` — même constat que `classroom_assignment_solver_config`
+/// (plan_migration_multi_solver.md §3.1) : posé sur `config.termination` (solveur-global), il est
+/// ignoré par `lower_default_runtime` (`lowering.rs`) tant que `config.phases` reste vide (le
+/// profil "model-aware" par défaut). CETTE fonction avait été initialement laissée INTACTE sur ce
+/// point, car COURSE_PLACEMENT a DEUX variables scalaires (`timeslot_idx` puis
+/// `week_type_choice_idx`, dans l'ordre de déclaration du struct `Course` ci-dessus — c'est aussi
+/// l'ordre que `model.variables()` expose, voir `defaults.rs::compile_default_runtime_bindings`)
+/// que le profil par défaut résout en DEUX étapes `ScalarFirstFit` séparées (`stages.rs::
+/// scalar_first_fit_step`, une par variable NON couverte par un groupe d'affectation) — une
+/// construction explicite À UNE SEULE étape (comme pour CLASSROOM_ASSIGNMENT) avait déjà, plus
+/// haut dans cette session, mesuré une régression de convergence (les deux variables résolues
+/// ensemble par cours plutôt qu'en deux passes successives sur tous les cours).
+///
+/// Correctif : reproduire fidèlement les DEUX étapes séparées, chacune explicitement CIBLÉE sur
+/// sa variable (`ConstructionHeuristicConfig.target`, exactement ce que fait
+/// `stages.rs::scalar_first_fit_config` en interne — `construction_heuristic_type: FirstFit` est
+/// déjà la valeur par défaut, `ConstructionHeuristicType::default()`), dans le MÊME ordre
+/// (`timeslot_idx` avant `week_type_choice_idx`), puis une phase de recherche locale explicite
+/// portant la limite `unimproved_seconds_spent_limit` — même motif que CLASSROOM_ASSIGNMENT.
+/// `entity_class: None` (plutôt que `Some("Course")`) : suffisant et plus sûr, `variable_name`
+/// seul désambiguïse déjà (aucune autre entité du modèle ne déclare `timeslot_idx`/
+/// `week_type_choice_idx`), sans dépendre du format exact que la macro `#[planning_entity]` donne
+/// au nom de classe en interne. Validé par `solve_tests::solve_resolves_a_course_placement_
+/// problem_without_a_quality_regression_from_explicit_construction_staging` (ci-dessous) ET par
+/// une comparaison empirique (script `verify_unimproved_course_placement_quality.py`, scratchpad) :
+/// score moyen inchangé entre l'ancien profil implicite et ce profil explicite sur un jeu
+/// représentatif, à plusieurs budgets.
 fn course_placement_solver_config(solution: &Schedule, mut config: SolverConfig) -> SolverConfig {
     config.termination = Some(solverforge::config::TerminationConfig {
         seconds_spent_limit: Some(solution.spent_limit_seconds),
-        unimproved_seconds_spent_limit: solution.unimproved_spent_limit_seconds,
         best_score_limit: solution
             .best_score_feasible
             .then(|| format!("0hard/{}soft", i64::MIN)),
         ..Default::default()
     });
+    if let Some(unimproved_seconds) = solution.unimproved_spent_limit_seconds {
+        let staged_scalar = |variable_name: &str| solverforge::config::ConstructionHeuristicConfig {
+            target: solverforge::config::VariableTargetConfig {
+                entity_class: None,
+                variable_name: Some(variable_name.to_string()),
+            },
+            ..Default::default()
+        };
+        config.phases = vec![
+            solverforge::config::PhaseConfig::ConstructionHeuristic(staged_scalar("timeslot_idx")),
+            solverforge::config::PhaseConfig::ConstructionHeuristic(staged_scalar(
+                "week_type_choice_idx",
+            )),
+            solverforge::config::PhaseConfig::LocalSearch(solverforge::config::LocalSearchConfig {
+                termination: Some(solverforge::config::TerminationConfig {
+                    unimproved_seconds_spent_limit: Some(unimproved_seconds),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ];
+    }
     config
 }
