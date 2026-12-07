@@ -11,10 +11,21 @@ dossier contient le workspace Cargo à 3 crates :
 - `klepsydrix_solver_py/` — cdylib PyO3/Maturin, le seul adaptateur utilisé pour l'instant
   (serveur). Expose un module Python `klepsydrix_solver_py`.
 - `klepsydrix_solver_wasm/` — squelette vide (wasm-bindgen), pour que la structure du workspace
-  n'ait jamais à bouger quand un adaptateur navigateur sera écrit. **Non vérifié** : la
-  compatibilité réelle de `solverforge-solver` (dépend de `tokio`) avec la cible
-  `wasm32-unknown-unknown` n'a pas été testée (target pas installé dans cette session) — à faire
-  avant d'y mettre du contenu réel.
+  n'ait jamais à bouger quand un adaptateur navigateur sera écrit. **Compatibilité `wasm32-unknown-
+  unknown` vérifiée, avec une réserve runtime** (`rustup target add wasm32-unknown-unknown` puis
+  `cargo check`/`cargo build --target wasm32-unknown-unknown -p klepsydrix_solver_core`) :
+  - Compile, avec un correctif additif mineur et SANS effet sur la cible serveur :
+    `klepsydrix_solver_core/Cargo.toml` ajoute `[target.'cfg(target_arch = "wasm32")'.dependencies]
+    getrandom = { version = "0.4.3", features = ["wasm_js"] }` — `getrandom` (transitif via
+    `rand`/`chacha20`, PAS `solverforge`) refuse sinon de compiler pour ce target
+    (`compile_error!` explicite sans la feature `wasm_js`, accès à `crypto.getRandomValues()`).
+  - **Réserve documentée dans `rayon-core` lui-même** ("Global fallback when threading is
+    unsupported") : sur ce target, le pool `rayon` global bascule en mode mono-thread, et
+    `rayon::spawn` (utilisé par `SolverManager::submit` pour CHAQUE résolution, voir §2.1.b)
+    "may not execute at all" dans ce mode sans un `join`/`broadcast` qui lui donne une ouverture.
+    Compile ne veut donc pas dire "une résolution via `SolverManager` s'exécute réellement" — seul
+    un test RUNTIME (`wasm-bindgen-test`, navigateur/Node) trancherait, pas fait cette session. Le
+    scoring pur (`analyze()`, synchrone) n'a a priori aucune raison d'être concerné.
 
 ## Build local (itération rapide)
 

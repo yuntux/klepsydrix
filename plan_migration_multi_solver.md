@@ -1446,10 +1446,12 @@ Vérifié par 2 tests Rust autonomes (`solve_tests.rs`) et 2 tests d'intégratio
 bout sur BDD réelle (groupe de salles résolu + cascade de décrémentation ; capacité insuffisante
 correctement refusée). Suite complète : 1063 tests passent.
 
-Reste : la vérification de la compatibilité `wasm32-unknown-unknown` de `solverforge-solver`
-(dépend de `tokio`, non testée dans cette session — voir §2.3 point 1). Les DEUX domaines ont
-maintenant une vraie résolution SolverForge câblée (toujours derrière `SOLVER_ENGINE = "timefold"`
-— aucun changement de comportement de production) ; `explain`/`compute_heatmap` restent `None`
+**Vérification `wasm32-unknown-unknown` de `solverforge-solver` exécutée (§2.3 point 1)** : compile
+avec un correctif additif mineur (`getrandom`/`wasm_js`, scopé au target) ; réserve runtime
+documentée sur `SolverManager`/`rayon::spawn` en mode de repli mono-thread — voir §2.3 point 1 pour
+le détail complet. Les DEUX domaines ont maintenant une vraie résolution SolverForge câblée
+(toujours derrière `SOLVER_ENGINE = "timefold"` — aucun changement de comportement de production) ;
+`explain`/`compute_heatmap` restent `None`
 côté SolverForge pour COURSE_PLACEMENT (non implémentés — CLASSROOM_ASSIGNMENT n'en a jamais eu,
 ni côté Timefold).
 
@@ -1563,10 +1565,31 @@ trace, plutôt que supprimés silencieusement (cohérent avec la pratique de ce 
      `SolverEngine` (engine_protocol.py) — voir point 3 corrigé plus bas.
    - `klepsydrix_solver_wasm` (cdylib, wasm-bindgen) : squelette vide (`lib.rs` avec juste un point
      d'entrée qui ne fait rien), pour que la structure du workspace n'ait jamais à bouger plus tard.
-     **Risque non vérifié, à lever avant d'y mettre du contenu réel** : `solverforge-solver` dépend
-     de `tokio` (`sync`) — la compatibilité réelle d'une cible `wasm32-unknown-unknown` n'a pas été
-     testée dans cette session, seulement lue dans la doc. À vérifier par un `cargo build --target
-     wasm32-unknown-unknown` dès que ce crate reçoit un premier contenu, pas supposé a priori.
+     **Risque levé, avec une réserve importante** (vérifié : `rustup target add wasm32-unknown-
+     unknown` + `cargo check --target wasm32-unknown-unknown -p klepsydrix_solver_core`) :
+     - `cargo check` **échoue d'abord** sur `getrandom` (dépendance transitive via `rand`/`chacha20`,
+       PAS `solverforge` lui-même) : `wasm32-unknown-unknown` exige d'activer explicitement la
+       feature `wasm_js` (accès à `crypto.getRandomValues()` du navigateur) — sans ça, `compile_error!`
+       explicite (voir `getrandom-0.4.3/src/backends.rs`). Corrigé par une dépendance scopée au
+       target dans `klepsydrix_solver_core/Cargo.toml` (`[target.'cfg(target_arch = "wasm32")'.
+       dependencies] getrandom = { version = "0.4.3", features = ["wasm_js"] }`) — ZÉRO effet sur la
+       cible serveur normale (`cfg(target_arch = "wasm32")` ne s'applique jamais à `aarch64`/`x86_64`).
+     - Une fois ce correctif en place, **`cargo check` (et `cargo build`) réussissent** pour toute la
+       chaîne de dépendances — `solverforge`, `solverforge-scoring`, `solverforge-solver`, `rayon`,
+       `tokio` compilent tous pour `wasm32-unknown-unknown`.
+     - **Réserve, trouvée dans la documentation du crate `rayon-core` LUI-MÊME** (`rayon-core-1.13.0/
+       src/lib.rs`, section "Global fallback when threading is unsupported") : sur `wasm32-unknown-
+       unknown`, le pool `rayon` global bascule automatiquement en mode mono-thread (pas de panique) —
+       MAIS "non-blocking calls like `spawn` may not execute at all, unless a lower-priority call
+       like `broadcast` gives them an opening". Or `SolverManager::submit` (crate `solverforge-
+       solver`) lance CHAQUE résolution via exactement `rayon::spawn(...)` (voir §2.1.b) — rien
+       d'autre n'appelle jamais `join`/`broadcast` pour "débloquer" ce spawn en environnement wasm.
+       **Autrement dit : ça COMPILE, mais rien ne garantit qu'une résolution réelle via `SolverManager`
+       s'exécute un jour dans ce mode de repli** — seule une vérification RUNTIME (`wasm-bindgen-test`
+       dans un navigateur/Node, pas seulement `cargo build`) pourrait le confirmer ou l'infirmer, et
+       elle n'a pas été faite cette session. Le scoring pur (`analyze()`, synchrone, pas de `spawn`)
+       n'a lui aucune raison d'être affecté par cette réserve. Les docs du crate `solverforge` lui-même
+       sont muettes sur le sujet wasm — ni confirmé ni infirmé par ses propres mainteneurs.
    Coût de le faire dès maintenant : quasi nul (un `Cargo.toml` de workspace + 3 dossiers). Coût de
    NE PAS le faire : réorganiser un seul gros crate en 3 plus tard oblige à retoucher tous les
    chemins d'import Rust déjà écrits — un refactor pur sans valeur ajoutée, à éviter en le faisant
