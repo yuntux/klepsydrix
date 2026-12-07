@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 # principe d'injection de dépendance). Chacun des 3 fichiers d'entrée (course_placement_solver.py,
 # classroom_assignment_solver.py, optimize_pipeline_solver.py) lit cette constante et la résout
 # dans SON PROPRE registre via resolve_engine().
-SOLVER_ENGINE = "timefold"
+SOLVER_ENGINE = "solverforge"
 
 
 class _PerDbSolverState:
