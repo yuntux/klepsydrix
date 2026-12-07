@@ -1760,30 +1760,41 @@ incomplet de leur API côté `klepsydrix_solver_core`)** :
   **Plus bloquant pour la bascule de `SOLVER_ENGINE` vers "solverforge" en COURSE_PLACEMENT.**
 
 **Résultats** (jeu par défaut : 8 profs, 25 cours, 6 salles, budget 15s, 3 répétitions — ordres de
-grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) :
+grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) —
+**re-mesurés après le correctif `allows_unassigned`**, `COURSE_PLACEMENT` avec `best_score_feasible
+=True` cette fois (le réglage réel de production, redevenu possible — voir "Correctif appliqué et
+vérifié" ci-dessus ; `CLASSROOM_ASSIGNMENT` inchangé, sa politique n'a jamais été concernée par le
+bug) :
 
 | Domaine | Moteur | Temps moy. (s) | Temps min/max (s) | Hard moy. | Soft moy. |
 |---|---|---|---|---|---|
-| COURSE_PLACEMENT | timefold | 15.73 | 15.07 / 17.02 | 0.0 | 18.3 |
-| COURSE_PLACEMENT | solverforge | 15.01 | 15.01 / 15.02 | 0.0 | 17.3 |
-| CLASSROOM_ASSIGNMENT | timefold | 13.45 | 13.36 / 13.59 | 0.0 | 0.0 |
-| CLASSROOM_ASSIGNMENT | solverforge | 15.13 | 15.09 / 15.17 | 0.0 | 0.0 |
+| COURSE_PLACEMENT | timefold | 1.691 | 0.435 / 3.139 | 0.0 | 18.0 |
+| COURSE_PLACEMENT | solverforge | 0.295 | 0.281 / 0.314 | 0.0 | 17.0 |
+| CLASSROOM_ASSIGNMENT | timefold | 13.391 | 13.199 / 13.594 | 0.0 | 0.0 |
+| CLASSROOM_ASSIGNMENT | solverforge | 15.093 | 15.042 / 15.177 | 0.0 | 0.0 |
 
-- **Performance** : les deux moteurs respectent le budget dans le même ordre de grandeur.
-  SolverForge colle plus précisément au budget demandé (écart <0.1s) ; Timefold dépasse parfois
-  (jusqu'à +2s sur 15s, probablement l'intervalle de vérification de la condition d'arrêt côté
-  JPype/JVM). Pour CLASSROOM_ASSIGNMENT, Timefold s'arrête PLUS TÔT que le budget (13.45s sur 15s,
-  via `unimproved_spent_limit_seconds=10` — convergence détectée) alors que SolverForge va au bout
-  du budget sans jamais déclencher cet arrêt anticipé sur ce jeu — à creuser si l'écart se confirme
-  sur un jeu plus gros (pourrait indiquer que l'implémentation Rust de `unimproved_spent_limit_
-  seconds` ne se déclenche pas dans les mêmes conditions que côté Timefold, pas forcément un bug,
-  mais pas encore vérifié).
+(Anciens chiffres COURSE_PLACEMENT, mesurés SANS `best_score_feasible` pour contourner le bug —
+conservés pour mémoire, pas comparables un à un à la ligne ci-dessus puisque la politique a changé :
+timefold 15.73s/soft=18.3, solverforge 15.01s/soft=17.3.)
+
+- **Performance** : avec `best_score_feasible=True` actif sur les deux moteurs pour
+  COURSE_PLACEMENT, les deux s'arrêtent dès que le hard atteint 0, bien avant le budget de 15s —
+  et SolverForge le fait nettement plus vite (0.295s en moyenne, quasi aucune variance) que
+  Timefold (1.691s en moyenne, variance notable 0.44s-3.14s, probablement l'intervalle de
+  vérification de la condition d'arrêt côté JPype/JVM, déjà observé avant ce correctif). Pour
+  CLASSROOM_ASSIGNMENT (policy inchangée, pas de `best_score_feasible`), Timefold s'arrête PLUS TÔT
+  que le budget (13.39s sur 15s, via `unimproved_spent_limit_seconds=10` — convergence détectée)
+  alors que SolverForge va au bout du budget sans jamais déclencher cet arrêt anticipé sur ce jeu —
+  à creuser si l'écart se confirme sur un jeu plus gros (pourrait indiquer que l'implémentation
+  Rust de `unimproved_spent_limit_seconds` ne se déclenche pas dans les mêmes conditions que côté
+  Timefold, pas forcément un bug, mais pas encore vérifié).
 - **Qualité (COURSE_PLACEMENT)** : `HardSoftScore` ici récompense (`.reward()`) certaines
   préférences (voir `resource_preference_soft_reward`, constraints.rs/constraints.py) — soft POSITIF
-  = MEILLEUR. SolverForge (17.3) légèrement sous Timefold (18.3) à budget égal sur ce jeu — écart
-  mineur, documenté comme demandé par §3.1 plutôt que traité comme un verdict : à re-mesurer sur un
-  jeu plus gros/plus long avant toute conclusion (3 répétitions sur un jeu synthétique ne suffisent
-  pas à trancher "SolverForge égale Timefold").
+  = MEILLEUR. SolverForge (17.0) légèrement sous Timefold (18.0) à budget égal sur ce jeu — même
+  écart mineur (~1 point) qu'avant le correctif, donc stable quel que soit le réglage de
+  `best_score_feasible` — documenté comme demandé par §3.1 plutôt que traité comme un verdict : à
+  re-mesurer sur un jeu plus gros/plus long avant toute conclusion (3 répétitions sur un jeu
+  synthétique ne suffisent pas à trancher "SolverForge égale Timefold").
 - **Qualité (CLASSROOM_ASSIGNMENT)** : soft=0 pour les deux — NON CONCLUANT, pas une vraie parité :
   le jeu synthétique de ce script ne crée aucune préférence de salle/continuité (`Preference`), donc
   aucun des deux moteurs n'a de levier soft à actionner ici. À enrichir (option `--with-preferences`

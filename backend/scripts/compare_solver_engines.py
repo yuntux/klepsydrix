@@ -217,13 +217,13 @@ def main():
     parser.add_argument("--classrooms", type=int, default=6)
     args = parser.parse_args()
 
-    # PAS `best_score_feasible=True` ici (contrairement à `course_placement_solver.py` en
-    # production) : voir plan_migration_multi_solver.md §3.1, constat SolverForge — ce mode
-    # déclenche un panic Rust (`week_type_choice_idx` jamais initialisé) dès qu'un cours "Q" n'a
-    # aucun conflit prof actif, cas courant dans un jeu de données plus large qu'un test unitaire
-    # ciblé. Un budget de temps simple évite le bug ET reste l'exacte sémantique "budget égal"
-    # que cette comparaison vise (voir le commentaire de ce même §3.1 sur TerminationPolicy).
-    cp_policy = TerminationPolicy(spent_limit_seconds=args.course_placement_seconds)
+    # `best_score_feasible=True` — même réglage que `course_placement_solver.py` en production,
+    # voir plan_migration_multi_solver.md §3.1 : jusqu'au correctif `allows_unassigned` sur
+    # `week_type_choice_idx` (domain.rs), ce mode faisait paniquer SolverForge dès qu'un cours "Q"
+    # n'avait aucun conflit prof actif — ce script contournait le bug avec un budget de temps
+    # simple. Corrigé depuis (reproduction minimale testée côté Rust), donc on reproduit à nouveau
+    # le réglage réel de production pour une comparaison fidèle.
+    cp_policy = TerminationPolicy(spent_limit_seconds=args.course_placement_seconds, best_score_feasible=True)
     cp_seed = lambda db, seed: _seed_course_placement(db, teachers=args.teachers, courses=args.courses, seed=seed)
     timefold_cp = _run_samples(
         TIMEFOLD_COURSE_PLACEMENT.build_problem, TIMEFOLD_COURSE_PLACEMENT.run_solve, cp_policy,
