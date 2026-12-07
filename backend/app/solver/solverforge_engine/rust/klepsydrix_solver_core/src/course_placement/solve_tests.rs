@@ -192,3 +192,57 @@ fn solve_with_a_teacher_fact_and_unrelated_course_does_not_crash_with_a_larger_r
     MANAGER.delete(job_id).expect("un job terminal devrait pouvoir être supprimé");
     assert_eq!(solution.courses.len(), 1);
 }
+
+/// **DIAGNOSTIC** (plan_migration_multi_solver.md §3.1, "Diagnostic approfondi") — reproduction
+/// minimale du crash `best_score_feasible` : UN SEUL cours "Q" (`week_type_range = ["A", "B"]`,
+/// `week_type_choice_idx: None`), AUCUN conflit actif (aucun autre cours, `teacher_ids: vec![]`) —
+/// A et B scorent alors à égalité avec "non assigné", donc sous `ConstructionObligation::
+/// PreserveUnassigned` (défaut du crate) la construction peut légitimement se terminer sans jamais
+/// toucher cette variable, et `best_score_feasible` (`0hard/{i64::MIN}soft`) l'arrête dès que le
+/// hard atteint 0 par ce biais — laissant `week_type_choice_idx` non assigné. AVANT le correctif
+/// `allows_unassigned` sur `domain.rs::Course::week_type_choice_idx`, ceci faisait paniquer le
+/// solveur («mandatory planning work incomplete»). Ce test vérifie que la résolution se termine
+/// maintenant normalement, et que `week_type()` renvoie malgré tout une vraie valeur de la plage
+/// légale (repli `week_type_range[0]`, jamais une valeur hors plage comme l'ancien `"W"` codé en
+/// dur — invalide ici puisque `"W"` n'appartient pas à `week_type_range`).
+#[test]
+fn solve_resolves_an_unconflicted_quinzaine_course_without_crashing() {
+    crate::ensure_large_stack_rayon_pool();
+    let lone_quinzaine = Course {
+        week_type_range: vec!["A".to_string(), "B".to_string()], week_type_choices: vec![0, 1], week_type_choice_idx: None,
+        ..minimal_course(1, None)
+    };
+
+    let schedule = Schedule {
+        timeslots: vec![minimal_timeslot(0, 1, 480)],
+        preferences: vec![],
+        class_part_links: vec![],
+        teachers: vec![],
+        divisions: vec![],
+        resource_constraints: vec![],
+        course_to_course_constraints: vec![],
+        group_demands: vec![],
+        courses: vec![lone_quinzaine],
+        spent_limit_seconds: 5,
+        best_score_feasible: true,
+        unimproved_spent_limit_seconds: None,
+        score: None,
+    };
+
+    let (job_id, mut receiver) = MANAGER.solve(schedule).expect("le job de résolution devrait démarrer");
+    let solution = loop {
+        match receiver.blocking_recv().expect("le solveur devrait émettre un événement terminal") {
+            SolverEvent::Completed { solution, .. } => break solution,
+            SolverEvent::Failed { error, .. } => panic!("la résolution a échoué : {error}"),
+            _ => continue,
+        }
+    };
+    MANAGER.delete(job_id).expect("un job terminal devrait pouvoir être supprimé");
+
+    let resolved = solution.courses.iter().find(|c| c.id == 1).unwrap();
+    assert!(
+        resolved.week_type() == "A" || resolved.week_type() == "B",
+        "week_type() devrait rester dans la plage légale du cours même si la variable est restée non assignée, trouvé {:?}",
+        resolved.week_type()
+    );
+}

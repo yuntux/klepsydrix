@@ -255,26 +255,33 @@ pub struct Course {
     #[planning_variable(value_range_provider = "timeslots", allows_unassigned = true)]
     pub timeslot_idx: Option<usize>,
 
-    // SANS `allows_unassigned` (comme l'original Python, qui omet aussi `allows_unassigned` sur
-    // `week_type` — défaut `false`) : contrairement à `timeslot_idx` (Overconstrained Planning, un
-    // cours peut légitimement rester non placé), `week_type` doit TOUJOURS finir résolu — ni
-    // vraiment "non assignable", ni une absence de valeur acceptée en sortie de résolution. `None`
-    // reste une valeur de DÉPART légale (cours "Q" pas encore résolu, voir le commentaire plus
-    // haut), simplement pas un état final toléré.
-    #[planning_variable(value_range_provider = "week_type_choices")]
+    // `allows_unassigned = true` (plan_migration_multi_solver.md §3.1, "Diagnostic approfondi") :
+    // pour un cours "Q" sans conflit actif, A et B scorent à égalité avec "non assigné", donc sous
+    // `ConstructionObligation::PreserveUnassigned` (défaut du crate) la construction peut
+    // légitimement se terminer sans jamais toucher cette variable — et `best_score_feasible` (qui
+    // traduit `TerminationPolicy.best_score_feasible` en `best_score_limit`, voir plus bas) peut
+    // alors arrêter la construction avant que ça n'arrive, laissant la variable non assignée. SANS
+    // `allows_unassigned`, le solveur exige un état final résolu et panique («mandatory planning
+    // work incomplete»). Avec `allows_unassigned`, `None` en sortie est légal, et `week_type()`
+    // ci-dessous lui substitue un repli sûr (`week_type_range[0]`, jamais une valeur fixe) — même
+    // convention que `is_pinned` côté `course_placement_common.py` (~ligne 429).
+    #[planning_variable(value_range_provider = "week_type_choices", allows_unassigned = true)]
     pub week_type_choice_idx: Option<usize>,
 }
 
 impl Course {
     /// Résout `week_type_choice_idx` en la vraie valeur `&str` ("W"/"A"/"B") — voir le commentaire
-    /// sur `week_type_range`/`week_type_choices` ci-dessus. `"W"` de repli pour un index non
-    /// encore assigné (état transitoire avant que l'heuristique de construction ne s'exécute,
-    /// jamais un état final) plutôt qu'un `panic!` : aucun des ~60 sites de lecture de
-    /// `constraints.rs` n'a besoin de distinguer ce cas, `analyze()`/`score_course_placement`
-    /// (scoring d'un état figé, jamais en cours de résolution) ne le rencontrent d'ailleurs jamais.
+    /// sur `week_type_range`/`week_type_choices` ci-dessus. Repli sur `week_type_range[0]` (JAMAIS
+    /// une valeur fixe type `"W"` : pour un cours "Q", `week_type_range = ["A","B"]`, `"W"` n'y
+    /// figure même pas — un ancien repli `"W"` codé en dur ici changeait silencieusement la
+    /// périodicité d'un cours "Q" non résolu) pour un index `None`, que ce soit l'état transitoire
+    /// avant construction ou — depuis `allows_unassigned` ci-dessus — un état final légitimement
+    /// resté non assigné. `"W"` en toute dernière extrémité seulement, si `week_type_range` est
+    /// vide (ne devrait jamais arriver, chaque cours a au moins une valeur légale).
     pub fn week_type(&self) -> &str {
         self.week_type_choice_idx
             .and_then(|idx| self.week_type_range.get(idx))
+            .or_else(|| self.week_type_range.first())
             .map(String::as_str)
             .unwrap_or("W")
     }

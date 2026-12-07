@@ -430,9 +430,11 @@ impl SolveHandle {
 /// réassemblé : les seules données que l'appelant Python n'a pas déjà (il a construit
 /// `timeslots`/`courses` lui-même) sont les DEUX variables de décision que le solveur a choisies
 /// pour chaque cours — `timeslot_idx` (index dans la liste `timeslots` d'origine, même espace que
-/// `PyCourse.timeslot_idx`, `None` si resté non placé) et `week_type` (toujours une vraie valeur,
-/// voir `domain.rs::Course::week_type_choice_idx` — jamais "non assignée" en sortie, contrairement
-/// à `timeslot_idx`).
+/// `PyCourse.timeslot_idx`, `None` si resté non placé) et `week_type` (toujours une `String`, PAS
+/// un `Option` — voir `domain.rs::Course::week_type_choice_idx`/`week_type()` : la variable de
+/// décision peut rester légitimement non assignée depuis `allows_unassigned`, mais `week_type()`
+/// lui substitue alors un repli sûr côté Rust, donc l'appelant Python ne voit jamais `None` ici,
+/// contrairement à `timeslot_idx`).
 ///
 /// `py.allow_threads` libère le GIL pendant `blocking_recv()` (le job tourne sur un thread `rayon`
 /// séparé, voir `SolverManager::submit`) — sans ça, tout appel Python concurrent (y compris

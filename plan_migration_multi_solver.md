@@ -1698,11 +1698,10 @@ professeur avec un autre cours du problème (vrai conflit à résoudre), le solv
 a_quinzaine_course`, qui n'a donc jamais exercé ce cas). **Ce script contourne le bug** en comparant
 à budget de temps simple (`spent_limit_seconds` seul, sans `best_score_feasible`) plutôt que de
 reproduire exactement le réglage de production — ce qui reste la bonne sémantique "budget égal"
-voulue par ce §3.1, mais NE CORRIGE RIEN côté production : `course_placement_solver.py` plante
-TOUJOURS avec `best_score_feasible=True` sur ce cas. **Bloquant pour toute bascule de
-`SOLVER_ENGINE` vers "solverforge" en COURSE_PLACEMENT** tant que ce point n'est pas corrigé côté
-`klepsydrix_solver_core`/`solverforge-solver` (hors périmètre de ce script) — à traiter avant la
-Phase 4, pas une note cosmétique.
+voulue par ce §3.1, mais NE CORRIGEAIT RIEN côté production à l'époque de cette note. **Corrigé
+depuis** (voir "Correctif appliqué et vérifié" ci-dessous) — ce contournement du script n'est donc
+plus un blocage de production, simplement conservé car c'est toujours la bonne sémantique "budget
+égal" pour CETTE comparaison précise.
 
 **Diagnostic approfondi (cause racine confirmée, PAS un bug `solverforge-solver` — un usage
 incomplet de leur API côté `klepsydrix_solver_core`)** :
@@ -1740,17 +1739,25 @@ incomplet de leur API côté `klepsydrix_solver_core`)** :
   MÊME donnée SANS `best_score_feasible` (profil par défaut intact) atteint `hard=0` en ~15s de
   façon fiable. Correctif abandonné (reverté, non commité) : il échangerait un crash contre une
   dégradation de convergence sur des jeux de taille réaliste, pas un progrès net.
-- **Piste alternative, PAS ENCORE essayée** : déclarer `week_type_choice_idx` `allows_unassigned`
-  (légal de le laisser non résolu) plutôt que de changer la construction, et laisser le code
-  Python/Rust de lecture de résultat substituer une valeur de repli sûre (`week_type_range[0]`,
-  même convention que le cas `is_pinned` déjà traité en Python, `course_placement_common.py`
-  ligne ~429) pour toute entité encore non assignée après le solve — ne touche pas à la structure de
-  construction du profil par défaut, donc pas de risque de régression de convergence. **Point
-  d'attention avant de l'essayer** : `Course::week_type()` (domain.rs) a DÉJÀ un repli sur `"W"` en
-  cas de `None` — sémantiquement FAUX pour un vrai cours "Q" (`week_type_range = ["A","B"]`, "W" n'y
-  figure jamais ; retomber sur "W" changerait silencieusement la périodicité du cours). Ce repli
-  existant devrait être corrigé en même temps (repli sur `week_type_range[0]`, jamais `"W"` en dur),
-  pas seulement l'attribut `allows_unassigned` ajouté isolément.
+- **Correctif appliqué et vérifié** (la piste alternative envisagée ci-dessus, effectivement
+  essayée) : `week_type_choice_idx` (domain.rs) déclaré `allows_unassigned = true` — légal de le
+  laisser non résolu, SANS toucher à la structure de construction du profil "model-aware" par
+  défaut (donc sans le risque de régression mesuré ci-dessus pour le correctif rejeté). Le repli
+  existant de `Course::week_type()` sur `"W"` codé en dur (sémantiquement faux pour un cours "Q",
+  "W" n'appartenant jamais à `week_type_range = ["A","B"]`) a été corrigé en même temps : repli sur
+  `week_type_range[0]` (`"W"` ne reste qu'un ultime filet si `week_type_range` est vide, cas qui ne
+  devrait jamais survenir). Un nouveau test Rust dédié,
+  `course_placement::solve_tests::solve_resolves_an_unconflicted_quinzaine_course_without_crashing`
+  (un seul cours "Q" sans aucun conflit, `best_score_feasible=true`), reproduit exactement le crash
+  et confirme qu'il ne se produit plus. Les 6 tests `klepsydrix_solver_core` et les 189 tests
+  `backend/tests/test_solver.py` passent après rebuild `--release`.
+  **Qualité re-vérifiée sur le jeu à 25 cours** (script jetable, même méthodologie que le correctif
+  rejeté) : `best_score_feasible=True` (réglage réel de production) ne plante plus ET retrouve
+  `hard=0`/`soft=17` en ~0.3s quel que soit le budget alloué (10/20/40s) — identique au score
+  obtenu par `best_score_feasible=False` sur le budget complet (10.0s→hard=0/soft=17,
+  20.0s→hard=0/soft=17, 40.0s→hard=0/soft=17). AUCUNE régression de convergence (contrairement au
+  correctif rejeté) : l'arrêt anticipé fonctionne même comme prévu à l'origine, sans compromis.
+  **Plus bloquant pour la bascule de `SOLVER_ENGINE` vers "solverforge" en COURSE_PLACEMENT.**
 
 **Résultats** (jeu par défaut : 8 profs, 25 cours, 6 salles, budget 15s, 3 répétitions — ordres de
 grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) :
