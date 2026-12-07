@@ -1704,6 +1704,54 @@ TOUJOURS avec `best_score_feasible=True` sur ce cas. **Bloquant pour toute bascu
 `klepsydrix_solver_core`/`solverforge-solver` (hors périmètre de ce script) — à traiter avant la
 Phase 4, pas une note cosmétique.
 
+**Diagnostic approfondi (cause racine confirmée, PAS un bug `solverforge-solver` — un usage
+incomplet de leur API côté `klepsydrix_solver_core`)** :
+- Le `RuntimeError` vient de `require_mandatory_completion`/`unresolved_mandatory_work`
+  (`solverforge-solver-0.32.0/src/runtime/compiler/executor/completion.rs`) — PyO3 le reçoit comme
+  une exception Python propre ; les lignes `thread '<unnamed>' panicked... Box<dyn Any>` imprimées
+  sur stderr juste avant viennent de `panic_runtime_execution_error`
+  (`.../executor/runner/failure.rs:44`), un mécanisme VOLONTAIRE de transport d'erreur par
+  `panic_any`/`catch_unwind` documenté comme tel dans leur propre code ("le point d'entrée configuré
+  ne rattrape que ce payload, laisse filer les panics étrangers") — cosmétique (le hook de panic par
+  défaut de Rust affiche toujours un message avant tout `catch_unwind`), pas un vrai crash non géré.
+- Cause exacte : `course_placement_solver_config` (domain.rs) pose `best_score_limit` sur le
+  `termination` SOLVER-WIDE, qui s'applique aussi bien à la phase de construction qu'à la recherche
+  locale — comportement DOCUMENTÉ ET TESTÉ côté `solverforge-solver`
+  (`src/scope/tests.rs::inphase_best_score_limit_requests_construction_config_termination`), donc
+  pas un bug de leur côté. `week_type_choice_idx` est un `#[planning_variable]` SANS `allows_
+  unassigned` (doit obligatoirement recevoir une valeur) mais l'obligation de construction par
+  défaut du profil "model-aware" pour une variable scalaire (`ConstructionObligation::
+  PreserveUnassigned`, `scalar_first_fit_config` dans `.../defaults/stages.rs`) l'autorise à RESTER
+  non assignée pendant la construction dès qu'aucun candidat n'améliore le score — exactement le cas
+  d'un cours "Q" sans conflit (A et B valent alors rigoureusement pareil). La condition d'arrêt
+  "0 hard" se déclenche alors AVANT que la recherche locale n'ait la moindre chance d'assigner cette
+  variable, et l'extraction finale échoue.
+- **Correctif testé et REJETÉ** : forcer `ConstructionObligation::AssignWhenCandidateExists` via un
+  `SolverConfig.phases` explicite (`ConstructionHeuristic` + `LocalSearch`) élimine bien le crash
+  (vérifié : la reproduction minimale ET les 189 tests de `test_solver.py` passent) — MAIS ce
+  correctif remplace aussi, par construction, le profil "model-aware" par défaut : celui-ci exécute
+  en réalité une étape `ScalarFirstFit` SÉPARÉE ET CIBLÉE (`VariableTargetConfig`) PAR VARIABLE
+  scalaire (une pour `timeslot_idx`, une pour `week_type_choice_idx`, dans un ordre précis), alors
+  qu'un `phases` explicite unique couvre toutes les variables scalaires en une seule étape non
+  ciblée — une différence de STRUCTURE de construction, pas seulement d'obligation. Conséquence
+  mesurée sur le jeu à 25 cours de ce script : avec le correctif, le solve ne retrouve plus
+  `hard=0` même après 40s (observé -9000/-13000/-13000 sur 10s/20s/40s, non monotone — chaque run
+  est un tirage aléatoire indépendant, `EnvironmentMode::NonReproducible` par défaut), alors que la
+  MÊME donnée SANS `best_score_feasible` (profil par défaut intact) atteint `hard=0` en ~15s de
+  façon fiable. Correctif abandonné (reverté, non commité) : il échangerait un crash contre une
+  dégradation de convergence sur des jeux de taille réaliste, pas un progrès net.
+- **Piste alternative, PAS ENCORE essayée** : déclarer `week_type_choice_idx` `allows_unassigned`
+  (légal de le laisser non résolu) plutôt que de changer la construction, et laisser le code
+  Python/Rust de lecture de résultat substituer une valeur de repli sûre (`week_type_range[0]`,
+  même convention que le cas `is_pinned` déjà traité en Python, `course_placement_common.py`
+  ligne ~429) pour toute entité encore non assignée après le solve — ne touche pas à la structure de
+  construction du profil par défaut, donc pas de risque de régression de convergence. **Point
+  d'attention avant de l'essayer** : `Course::week_type()` (domain.rs) a DÉJÀ un repli sur `"W"` en
+  cas de `None` — sémantiquement FAUX pour un vrai cours "Q" (`week_type_range = ["A","B"]`, "W" n'y
+  figure jamais ; retomber sur "W" changerait silencieusement la périodicité du cours). Ce repli
+  existant devrait être corrigé en même temps (repli sur `week_type_range[0]`, jamais `"W"` en dur),
+  pas seulement l'attribut `allows_unassigned` ajouté isolément.
+
 **Résultats** (jeu par défaut : 8 profs, 25 cours, 6 salles, budget 15s, 3 répétitions — ordres de
 grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) :
 
