@@ -42,9 +42,14 @@ class SolverForgeClassroomAssignmentProblem:
 @dataclass
 class SolverForgeClassroomAssignmentSolution:
     """Le `solution` que `run_solve` retourne et que `write_back` consomme — `assignments` miroir
-    exact du retour de `solve_classroom_assignment` (`{assignment_id: classroom_idx|None}`)."""
+    exact du retour de `solve_classroom_assignment` (`{assignment_id: classroom_idx|None}`).
+    `hard_score`/`soft_score` : voir le commentaire équivalent sur `SolverForgeCoursePlacement
+    Solution` (course_placement_adapter.py) — même raison d'être, même limite (jamais lu par
+    `write_back`/l'orchestrateur réel)."""
     assignments: Dict[int, Optional[int]]
     classroom_id_by_index: List[int]
+    hard_score: int
+    soft_score: int
 
 
 def _build_classroom_assignment_problem(
@@ -127,7 +132,7 @@ def _run_solve(problem: SolverForgeClassroomAssignmentProblem, policy: Terminati
     """Implémentation SolverForge de `SolverEngine.run_solve` (engine_protocol.py) — même contrat
     que `course_placement_adapter._run_solve` (`handle` remonté à `on_started` expose déjà
     `.terminate_early()`)."""
-    _hard, _soft, assignments = solve_classroom_assignment(
+    hard, soft, assignments = solve_classroom_assignment(
         problem.assignments,
         policy.spent_limit_seconds, policy.best_score_feasible, policy.unimproved_spent_limit_seconds,
         classrooms=problem.classrooms, fixed_bookings=problem.fixed_bookings,
@@ -136,6 +141,7 @@ def _run_solve(problem: SolverForgeClassroomAssignmentProblem, policy: Terminati
     )
     return SolverForgeClassroomAssignmentSolution(
         assignments=assignments, classroom_id_by_index=problem.classroom_id_by_index,
+        hard_score=hard, soft_score=soft,
     )
 
 

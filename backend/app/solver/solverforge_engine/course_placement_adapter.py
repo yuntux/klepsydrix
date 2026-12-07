@@ -49,9 +49,15 @@ class SolverForgeCoursePlacementProblem:
 @dataclass
 class SolverForgeCoursePlacementSolution:
     """Le `solution` que `run_solve` retourne et que `write_back` consomme — `assignments` miroir
-    exact du retour de `solve_course_placement` (`{course_id: (timeslot_idx, week_type)}`)."""
+    exact du retour de `solve_course_placement` (`{course_id: (timeslot_idx, week_type)}`).
+    `hard_score`/`soft_score` : score final tel que retourné par le binding Rust — jamais lu par
+    `write_back` (qui ne connaît que les affectations) ni par l'orchestrateur réel (qui ne lit que
+    `on_progress`, voir engine_protocol.py), mais nécessaire pour comparer la qualité du résultat
+    entre moteurs (plan_migration_multi_solver.md §3.1)."""
     assignments: Dict[int, Tuple[Optional[int], str]]
     timeslot_id_by_index: List[int]
+    hard_score: int
+    soft_score: int
 
 
 def _build_course_placement_problem(db: Session, school_id: Optional[int] = None) -> SolverForgeCoursePlacementProblem:
@@ -147,7 +153,7 @@ def _run_solve(problem: SolverForgeCoursePlacementProblem, policy: TerminationPo
     """Implémentation SolverForge de `SolverEngine.run_solve` (engine_protocol.py) — `handle`
     remonté à `on_started` expose déjà `.terminate_early()` (`SolveHandle`, `klepsydrix_solver_py`),
     même contrat que le `Solver` Timefold remonté tel quel par l'adaptateur Timefold."""
-    _hard, _soft, assignments = solve_course_placement(
+    hard, soft, assignments = solve_course_placement(
         problem.timeslots, problem.courses,
         policy.spent_limit_seconds, policy.best_score_feasible, policy.unimproved_spent_limit_seconds,
         preferences=problem.preferences, class_part_links=problem.class_part_links,
@@ -158,6 +164,7 @@ def _run_solve(problem: SolverForgeCoursePlacementProblem, policy: TerminationPo
     )
     return SolverForgeCoursePlacementSolution(
         assignments=assignments, timeslot_id_by_index=problem.timeslot_id_by_index,
+        hard_score=hard, soft_score=soft,
     )
 
 

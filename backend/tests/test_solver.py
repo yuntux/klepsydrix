@@ -7613,17 +7613,11 @@ def test_solverforge_classroom_assignment_adapter_respects_capacity(db_session: 
 
     problem = SOLVERFORGE_CLASSROOM_ASSIGNMENT.build_problem(db_session, school.id)
     policy = TerminationPolicy(spent_limit_seconds=10, best_score_feasible=True)
-    # `SolverForgeClassroomAssignmentSolution` (contrairement à l'objet Timefold) ne porte pas le
-    # score lui-même (voir engine_protocol.py — jamais lu par l'orchestrateur réel, qui passe
-    # exclusivement par `on_progress`) : capturé ici depuis la DERNIÈRE notification de progression.
-    last_score = []
     solution = SOLVERFORGE_CLASSROOM_ASSIGNMENT.run_solve(
-        problem, policy,
-        on_progress=lambda hard, soft: last_score.append((hard, soft)),
-        on_started=lambda handle: None,
+        problem, policy, on_progress=lambda hard, soft: None, on_started=lambda handle: None,
     )
     SOLVERFORGE_CLASSROOM_ASSIGNMENT.write_back(db_session, school.id, solution)
     db_session.commit()
 
-    assert last_score[-1][0] == -1, "aucune salle ne peut silencieusement convenir à un effectif trop grand"
+    assert solution.hard_score == -1, "aucune salle ne peut silencieusement convenir à un effectif trop grand"
 

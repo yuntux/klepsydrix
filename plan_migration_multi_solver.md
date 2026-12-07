@@ -1651,6 +1651,89 @@ trace, plutôt que supprimés silencieusement (cohérent avec la pratique de ce 
   moteurs N fois sur le même jeu de données et affiche un tableau comparatif), pas une mesure
   manuelle unique.
 
+**Fait** — `backend/scripts/compare_solver_engines.py` (`python -m backend.scripts.compare_solver_engines
+[--repetitions N] [--course-placement-seconds S] [--classroom-assignment-seconds S] [--teachers N]
+[--courses N] [--classrooms N]`).
+
+- **Jeu de données** : synthétique, seedé (reproductible), généré PAR le script — pas `init_demo.py`,
+  qui écrit directement dans la base configurée par `settings.database` (aucun paramètre de base
+  cible) : l'utiliser aurait soit pollué une vraie base du dépôt à chaque exécution, soit demandé de
+  ré-implémenter son ciblage de base pour un script jetable. §3.1 autorisait explicitement cette
+  alternative ("un jeu volontairement plus gros"). Une base SQLite en mémoire neuve par (moteur,
+  répétition) — jamais partagée, jamais écrite via `write_back` (seuls `build_problem`/`run_solve`
+  sont chronométrés ; écrire en base romprait l'identité du jeu de données entre répétitions).
+- **Prérequis** : `klepsydrix_solver_py` compilé en `--release` (sinon un vrai solve SolverForge sur
+  la famille `teacher_max_hours_*` peut stack-overflow, voir plus haut) — déjà fait pendant la
+  vérification du §3 courante.
+- **Correction nécessaire avant de pouvoir comparer la qualité** : les deux adaptateurs SolverForge
+  (`course_placement_adapter.py`, `classroom_assignment_adapter.py`) JETAIENT le `(hard, soft)`
+  retourné par `solve_course_placement`/`solve_classroom_assignment` (`_hard, _soft, assignments =
+  ...`) — rien ne portait le score final. Corrigé : `SolverForgeCoursePlacementSolution`/
+  `SolverForgeClassroomAssignmentSolution` portent désormais `hard_score`/`soft_score` (jamais lus
+  par `write_back` ni par l'orchestrateur réel, qui ne lit que `on_progress` — uniquement pour la
+  comparaison). `test_solverforge_classroom_assignment_adapter_respects_capacity` simplifié en
+  conséquence (lisait `hard` depuis la DERNIÈRE notification `on_progress`, un contournement devenu
+  inutile).
+
+**⚠️ Constat important — bug SolverForge, pas un artefact de ce script** : `best_score_feasible=True`
+(le réglage utilisé EN PRODUCTION par `course_placement_solver.py` pour TOUT solve COURSE_PLACEMENT,
+voir §0) fait planter `solve_course_placement` (panic Rust, pas une exception propre) dès qu'un cours
+"Q" ne porte AUCUN conflit actif (aucun autre cours ne partage un professeur/salle/division avec lui
+au même moment) — cas courant dans un jeu de données de taille réaliste, pas un cas exotique :
+
+```
+RuntimeError: runtime execution failed at phase 0: configured solve stopped with mandatory planning
+work incomplete: scalar variable Course.week_type_choice_idx (descriptor 0, variable 1) has 1
+unassigned entity row(s)
+```
+
+Reproduction minimale confirmée : UN SEUL cours "Q" non placé, sans aucun autre cours dans le
+problème (donc aucun conflit possible) — `week_type_choice_idx` n'est jamais initialisé par
+l'heuristique de construction avant que la condition d'arrêt "0 hard" (le mécanisme `i64::MIN`,
+§2.1.b) ne se déclenche, et l'extraction finale de la solution échoue sur cette variable encore
+non assignée. Confirmé PAS lié au nombre de cours/créneaux (reproduit de 1 à 25 cours) : lié
+spécifiquement à l'ABSENCE de conflit actif sur le cours "Q" — dès qu'un cours "Q" partage un
+professeur avec un autre cours du problème (vrai conflit à résoudre), le solve réussit normalement
+(c'est exactement la forme du test déjà vert `test_solverforge_course_placement_adapter_resolves_
+a_quinzaine_course`, qui n'a donc jamais exercé ce cas). **Ce script contourne le bug** en comparant
+à budget de temps simple (`spent_limit_seconds` seul, sans `best_score_feasible`) plutôt que de
+reproduire exactement le réglage de production — ce qui reste la bonne sémantique "budget égal"
+voulue par ce §3.1, mais NE CORRIGE RIEN côté production : `course_placement_solver.py` plante
+TOUJOURS avec `best_score_feasible=True` sur ce cas. **Bloquant pour toute bascule de
+`SOLVER_ENGINE` vers "solverforge" en COURSE_PLACEMENT** tant que ce point n'est pas corrigé côté
+`klepsydrix_solver_core`/`solverforge-solver` (hors périmètre de ce script) — à traiter avant la
+Phase 4, pas une note cosmétique.
+
+**Résultats** (jeu par défaut : 8 profs, 25 cours, 6 salles, budget 15s, 3 répétitions — ordres de
+grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) :
+
+| Domaine | Moteur | Temps moy. (s) | Temps min/max (s) | Hard moy. | Soft moy. |
+|---|---|---|---|---|---|
+| COURSE_PLACEMENT | timefold | 15.73 | 15.07 / 17.02 | 0.0 | 18.3 |
+| COURSE_PLACEMENT | solverforge | 15.01 | 15.01 / 15.02 | 0.0 | 17.3 |
+| CLASSROOM_ASSIGNMENT | timefold | 13.45 | 13.36 / 13.59 | 0.0 | 0.0 |
+| CLASSROOM_ASSIGNMENT | solverforge | 15.13 | 15.09 / 15.17 | 0.0 | 0.0 |
+
+- **Performance** : les deux moteurs respectent le budget dans le même ordre de grandeur.
+  SolverForge colle plus précisément au budget demandé (écart <0.1s) ; Timefold dépasse parfois
+  (jusqu'à +2s sur 15s, probablement l'intervalle de vérification de la condition d'arrêt côté
+  JPype/JVM). Pour CLASSROOM_ASSIGNMENT, Timefold s'arrête PLUS TÔT que le budget (13.45s sur 15s,
+  via `unimproved_spent_limit_seconds=10` — convergence détectée) alors que SolverForge va au bout
+  du budget sans jamais déclencher cet arrêt anticipé sur ce jeu — à creuser si l'écart se confirme
+  sur un jeu plus gros (pourrait indiquer que l'implémentation Rust de `unimproved_spent_limit_
+  seconds` ne se déclenche pas dans les mêmes conditions que côté Timefold, pas forcément un bug,
+  mais pas encore vérifié).
+- **Qualité (COURSE_PLACEMENT)** : `HardSoftScore` ici récompense (`.reward()`) certaines
+  préférences (voir `resource_preference_soft_reward`, constraints.rs/constraints.py) — soft POSITIF
+  = MEILLEUR. SolverForge (17.3) légèrement sous Timefold (18.3) à budget égal sur ce jeu — écart
+  mineur, documenté comme demandé par §3.1 plutôt que traité comme un verdict : à re-mesurer sur un
+  jeu plus gros/plus long avant toute conclusion (3 répétitions sur un jeu synthétique ne suffisent
+  pas à trancher "SolverForge égale Timefold").
+- **Qualité (CLASSROOM_ASSIGNMENT)** : soft=0 pour les deux — NON CONCLUANT, pas une vraie parité :
+  le jeu synthétique de ce script ne crée aucune préférence de salle/continuité (`Preference`), donc
+  aucun des deux moteurs n'a de levier soft à actionner ici. À enrichir (option `--with-preferences`
+  ou équivalent) avant de tirer une conclusion sur la qualité CLASSROOM_ASSIGNMENT.
+
 ### 3.2 Script de compilation Rust (futur CI) — x86_64 ET ARM64
 
 **Une extension Python compilée (le `.whl` produit par Maturin) est spécifique à une architecture
