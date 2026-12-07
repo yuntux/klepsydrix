@@ -189,9 +189,19 @@ struct PyResourceConstraint {
     id: i64,
     resource_type: String,
     resource_id: usize,
-    max_hours_per_day: Option<i64>,
-    max_hours_per_am: Option<i64>,
-    max_hours_per_pm: Option<i64>,
+    // `f64`, PAS `i64` : la colonne BDD (`ResourceConstraint.max_hours_per_day/am/pm`,
+    // `backend/app/models/constraint.py`) est un vrai `Float` SQLAlchemy — `#[derive(FromPyObject)]`
+    // en `i64` rejette STRICTEMENT tout `float` Python, même une valeur entière comme `2.0`
+    // (pyo3 ne coerce jamais implicitement). Jamais détecté avant que ce champ traverse cette
+    // frontière avec une VRAIE valeur issue de la colonne Float (tous les tests différentiels
+    // passent un `int` littéral codé en dur, `max_hours_per_day=2`, jamais un `float`) — converti
+    // en `i64` ci-dessous (`.round()`), même convention que `PyDivision` plus bas pour ses propres
+    // champs `float`. `teacher_max_hours_per_day/am/pm` (constraints.rs) comparent ce seuil à un
+    // COMPTE de cours (toujours entier), donc l'arrondi ne change rien en pratique (aucun seuil
+    // réaliste n'est fractionnaire — un seuil "2.5 cours" n'a pas de sens métier).
+    max_hours_per_day: Option<f64>,
+    max_hours_per_am: Option<f64>,
+    max_hours_per_pm: Option<f64>,
     only_one_half_day_per_day: bool,
     late_start_time: Option<String>,
     late_start_days_per_week: Option<i64>,
@@ -220,9 +230,9 @@ impl From<PyResourceConstraint> for ResourceConstraint {
             id: rc.id,
             resource_type: rc.resource_type,
             resource_id: rc.resource_id,
-            max_hours_per_day: rc.max_hours_per_day,
-            max_hours_per_am: rc.max_hours_per_am,
-            max_hours_per_pm: rc.max_hours_per_pm,
+            max_hours_per_day: rc.max_hours_per_day.map(|v| v.round() as i64),
+            max_hours_per_am: rc.max_hours_per_am.map(|v| v.round() as i64),
+            max_hours_per_pm: rc.max_hours_per_pm.map(|v| v.round() as i64),
             only_one_half_day_per_day: rc.only_one_half_day_per_day,
             late_start_time: rc.late_start_time,
             late_start_days_per_week: rc.late_start_days_per_week,

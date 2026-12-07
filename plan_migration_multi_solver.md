@@ -1914,6 +1914,78 @@ solverforge 15.01s/soft=17.3.)
   aucun des deux moteurs n'a de levier soft à actionner ici. À enrichir (option `--with-preferences`
   ou équivalent) avant de tirer une conclusion sur la qualité CLASSROOM_ASSIGNMENT.
 
+**`SOLVER_ENGINE` basculé sur `"solverforge"`** (`solver_orchestration.py:19`) — les deux domaines
+sont intégralement portés et vérifiés (62/62, 13/13), plus aucun bug bloquant connu, donc plus
+aucune raison de rester sur `"timefold"` en production. Une seule constante pour les 3 points
+d'entrée (COURSE_PLACEMENT, CLASSROOM_ASSIGNMENT, "Optimiser") — pas de bascule partielle possible.
+
+**Comparaison rejouée sur le jeu de démo RÉEL** (`--real-demo-data`, nouvelle option de ce script —
+`timetable.db`, TOUTES écoles, lecture seule : jamais de `write_back`/`commit`, voir sa docstring ;
+jeu dumpé aussi en JSON par `backend/scripts/dump_wasm_demo_data.py` pour le harnais WASM du §2.3) :
+
+| Domaine | Moteur | Temps moy. (s) | Temps min/max (s) | Hard moy. | Soft moy. |
+|---|---|---|---|---|---|
+| COURSE_PLACEMENT (48 cours réels) | timefold | 0.978 | 0.302 / 2.295 | 0.0 | 64.0 |
+| COURSE_PLACEMENT (48 cours réels) | solverforge | 0.018 | 0.015 / 0.023 | 0.0 | 64.0 |
+| CLASSROOM_ASSIGNMENT (0 affectation) | timefold | 0.080 | 0.030 / 0.179 | 0.0 | 0.0 |
+| CLASSROOM_ASSIGNMENT (0 affectation) | solverforge | 10.002 | 10.001 / 10.003 | 0.0 | 0.0 |
+
+- **COURSE_PLACEMENT, qualité IDENTIQUE** (soft=64.0 pour les deux) sur un jeu réel presque deux
+  fois plus gros que le synthétique (48 cours contre 25) — contrairement à l'écart mineur (~1
+  point) observé sur le jeu synthétique, SolverForge égale ici exactement Timefold. SolverForge
+  reste très nettement plus rapide (0.018s contre 0.978s, x54).
+- **CLASSROOM_ASSIGNMENT, écart inversé** par rapport au jeu synthétique : Timefold quasi instantané
+  (0.08s) contre SolverForge qui consomme le budget `unimproved_spent_limit_seconds=10` EN ENTIER
+  (10.00s pile). PAS un bug : ce jeu a 0 affectation à résoudre (voir note "Portée" plus haut) — un
+  problème à ZÉRO variable de décision a un score figé dès le départ, donc "sans amélioration
+  depuis X secondes" est VRAI dès la première vérification, mais cette vérification n'a lieu qu'au
+  bout du délai configuré (10s) par construction de ce critère d'arrêt — il n'existe aucune
+  détection "rien à faire, sors immédiatement" distincte côté SolverForge. Timefold, lui, détecte
+  apparemment ce cas (0 entité de planification) et sort presque immédiatement. Comportement
+  dégénéré du jeu de démo actuel (0 exigence de salle en GROUPE), pas une comparaison de fond
+  utile pour ce domaine — à re-mesurer une fois le jeu de démo enrichi d'au moins une exigence de
+  salle de groupe.
+- **Bugs supplémentaires découverts et corrigés en route** (aucun lié à SolverForge lui-même, tous
+  à la frontière PyO3, tous jamais détectés avant que des données RÉELLES — pas des fixtures de
+  test à la main — ne traversent cette frontière) :
+  - `ResourceConstraint.id: usize` → `i64` (déjà documenté plus haut dans ce §3.1) ;
+  - `ResourceConstraint.max_hours_per_day/am/pm` : colonnes `Float` SQLAlchemy réelles
+    (`backend/app/models/constraint.py`), jamais `int` — `PyResourceConstraint` les déclarait en
+    `i64`, rejeté SYSTÉMATIQUEMENT par `pyo3` pour tout `float` Python (même une valeur entière
+    comme `2.0`, jamais coercée implicitement). Tous les tests différentiels existants passent un
+    `int` littéral codé en dur (`_rust_rc(..., max_hours_per_day=2)`), jamais une vraie valeur ORM
+    — d'où l'angle mort. Corrigé : `f64` côté PyO3, arrondi en `i64` à la conversion (ce champ
+    n'est comparé qu'à un COMPTE de cours, toujours entier — `teacher_max_hours_per_day/am/pm`,
+    constraints.rs — donc l'arrondi ne change rien en pratique). Nouveau test dédié
+    (`test_resource_constraint_float_max_hours_per_day_does_not_crash_real_adapter`,
+    `backend/tests/test_solver.py`) qui passe par le VRAI adaptateur (`build_problem`/`run_solve`),
+    pas par la fixture `_rust_rc`, pour ne plus jamais rater cette classe de bug.
+
+**Audit exhaustif de la frontière PyO3** (les deux bugs ci-dessus ont la même forme : un champ
+Rust à type strict alimenté, en route vers une vraie colonne SQLAlchemy, par une valeur que ce
+type ne peut pas représenter — jamais détecté parce qu'AUCUN test différentiel ne passe par le
+vrai adaptateur, tous construisent leurs objets à la main avec des valeurs "propres") :
+- **Entiers** (`i64`/`usize`/`Option<...>`) : audit complet des DEUX fichiers de binding PyO3
+  (`course_placement.rs`, `classroom_assignment.rs`) croisé avec TOUTES les colonnes `Float` du
+  dépôt (14, dans 6 fichiers modèles) et toute valeur négative délibérée (`-rc.id`, sentinelles
+  `resource_id=-1`) — **0 mismatch supplémentaire** trouvé ; les deux bugs ci-dessus couvraient
+  les deux seuls points réels de la frontière.
+- **`String`/`bool` non-`Option`** : audit symétrique — plusieurs colonnes SONT nullables
+  (`weekly_order`/`group_course_order`/`max_separation`, `incompatible_*`/`prevent_consecutive_*`/
+  `only_one_half_day_per_day`), mais `course_placement_common.py` neutralise CHACUNE avant la
+  frontière PyO3 (`x.name if x else "NONE"` / `bool(x)`) — **0 crash possible aujourd'hui**, mais
+  ce sont des filets de code, pas une garantie structurelle : une future colonne nullable ajoutée
+  sans le même réflexe reproduirait l'angle mort.
+
+**Garde-fou permanent ajouté** (plutôt que de ré-auditer à chaque doute) :
+`test_solverforge_handles_the_real_demo_dataset_without_crashing`
+(`backend/tests/test_solver.py`) — fait tourner `build_problem`/`run_solve` des DEUX domaines sur
+le jeu de démo RÉEL (`timetable.db`, lecture seule stricte : jamais `write_back`/`commit`) en une
+seule passe, tous les types réels à la fois, sans qu'aucun champ particulier n'ait besoin d'être
+soupçonné à l'avance — exactement le scénario qui a révélé les deux bugs. `pytest.skip` (pas un
+échec) si cette base n'a pas encore de jeu de démo (CI, environnement neuf — `timetable.db` est
+gitignorée). S'ajoute aux tests différentiels existants, ne les remplace pas.
+
 ### 3.2 Script de compilation Rust (futur CI) — x86_64 ET ARM64
 
 **Une extension Python compilée (le `.whl` produit par Maturin) est spécifique à une architecture

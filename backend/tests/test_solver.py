@@ -3045,6 +3045,44 @@ def test_group_link_conflict_matches_rust_port(db_session: Session):
     assert breakdown_unplaced.get("Group link conflict", (0, 0, 0))[:2] == (0, 0)
 
 
+def test_resource_constraint_float_max_hours_per_day_does_not_crash_real_adapter(db_session: Session):
+    """**DIAGNOSTIC** (découvert en rejouant le script de comparaison §3.1 sur le jeu de démo réel,
+    plan_migration_multi_solver.md) — `ResourceConstraint.max_hours_per_day/am/pm`
+    (`backend/app/models/constraint.py`) est une vraie colonne `Float` SQLAlchemy ; tous les tests
+    `teacher_max_hours_per_*` existants passent un `int` littéral codé en dur à `_rust_rc`
+    (`max_hours_per_day=2`), jamais exercé via le VRAI adaptateur SolverForge
+    (`course_placement_adapter.py`), qui transmet la valeur ORM telle quelle — un vrai `float`
+    Python (`2.0`), même pour une valeur entière. `PyResourceConstraint.max_hours_per_day: i64`
+    faisait planter l'extraction PyO3 (`float` jamais coercé implicitement en `int`) dès qu'une
+    VRAIE `ResourceConstraint` traversait cette frontière. Corrigé : `f64` côté PyO3, arrondi en
+    `i64` à la conversion (`teacher_max_hours_per_day`/`am`/`pm` comparent ce seuil à un COMPTE de
+    cours, toujours entier — l'arrondi ne change rien en pratique). Ce test passe par le VRAI
+    chemin (`build_problem`/`run_solve` de l'adaptateur), pas `_rust_rc`, pour reproduire
+    exactement la frontière qui avait planté."""
+    from backend.app.solver.engine_protocol import TerminationPolicy
+    from backend.app.solver.solverforge_engine.course_placement_adapter import SOLVERFORGE_COURSE_PLACEMENT
+
+    school = db_session.query(School).first()
+    subject = db_session.query(Subject).first()
+    teacher = Teacher.create(db_session, {"code": "T_MHFLOAT", "first_name": "Prof", "last_name": "Mhfloat", "school_id": school.id})
+    ResourceConstraint.create(db_session, {"resource_type": "Teacher", "resource_id": teacher.id, "max_hours_per_day": 2})
+    db_session.commit()
+
+    for minutes in (480, 510, 540):
+        ts = Timeslot.create(db_session, {"day_of_week": 1, "minutes_from_midnight": minutes})
+        Course.create(db_session, {
+            "subject_id": subject.id, "school_id": school.id, "duration_minutes": 30,
+            "teacher_ids": [teacher.id], "timeslot_id": ts.id, "is_pinned": True,
+        })
+    db_session.commit()
+
+    problem = SOLVERFORGE_COURSE_PLACEMENT.build_problem(db_session, school.id)
+    solution = SOLVERFORGE_COURSE_PLACEMENT.run_solve(
+        problem, TerminationPolicy(spent_limit_seconds=5, best_score_feasible=True), lambda h, s: None, lambda handle: None,
+    )
+    assert solution.hard_score == -10000
+
+
 def test_teacher_max_hours_per_day_matches_rust_port(db_session: Session):
     """`teacher_max_hours_per_day` : même fixture que `test_teacher_max_hours_per_day_penalizes_
     excess` plus haut (3 cours de 30 min sur 3 créneaux du même jour, limite à 2 "heures" — en
@@ -7645,4 +7683,56 @@ def test_solverforge_classroom_assignment_adapter_respects_capacity(db_session: 
     db_session.commit()
 
     assert solution.hard_score == -1, "aucune salle ne peut silencieusement convenir à un effectif trop grand"
+
+
+# =====================================================================================
+# Garde-fou permanent contre l'angle mort structurel révélé en rejouant la comparaison §3.1 sur
+# le jeu de démo réel (plan_migration_multi_solver.md) : AUCUN test différentiel ci-dessus n'a
+# jamais détecté que ResourceConstraint.id/max_hours_per_day/am/pm pouvaient faire planter la
+# frontière PyO3 (id négatif délibéré, colonnes Float réelles) — parce qu'ils construisent tous
+# leurs objets à la main (`_rust_rc`/`types.SimpleNamespace`, valeurs `int` littérales), jamais
+# via le VRAI adaptateur qui lit la base. Un audit exhaustif (même session) n'a trouvé AUCUN
+# autre champ entier concerné, mais le même angle mort pourrait en théorie resurgir sur un autre
+# type (String/bool non-Option face à une colonne nullable) si le schéma évolue sans qu'aucun
+# test différentiel n'exerce le VRAI adaptateur. Plutôt qu'un test par champ suspect (il faudrait
+# deviner lequel), CE test fait tourner build_problem/run_solve des DEUX domaines sur le jeu de
+# démo RÉEL en une seule passe — tous les types réels à la fois, sans qu'aucun champ en
+# particulier n'ait besoin d'être soupçonné à l'avance.
+# =====================================================================================
+
+def test_solverforge_handles_the_real_demo_dataset_without_crashing():
+    """Fait tourner `build_problem`/`run_solve` (SolverForge, les DEUX domaines) sur le jeu de
+    démo réel (`timetable.db`, via `SessionLocal` — PAS le `db_session` isolé des autres tests de
+    ce fichier, qui ne reproduirait pas les mêmes types de données réels) — vise seulement
+    l'ABSENCE de crash à la frontière PyO3, pas une qualité de résolution précise (budgets courts
+    délibérément). Lecture seule stricte : jamais `write_back` ni `db.commit()`
+    (`db.rollback()` avant fermeture) — `timetable.db` ressort inchangée sur disque.
+
+    Skip (pas un échec) si cette base n'a pas encore de jeu de démo (CI, environnement neuf,
+    `timetable.db` est gitignorée) : ce garde-fou s'ajoute aux tests différentiels existants, il
+    ne prétend pas les remplacer ni garantir la présence de ce fichier partout."""
+    from backend.app.core.database import SessionLocal
+    from backend.app.solver.engine_protocol import TerminationPolicy
+    from backend.app.solver.solverforge_engine.classroom_assignment_adapter import SOLVERFORGE_CLASSROOM_ASSIGNMENT
+    from backend.app.solver.solverforge_engine.course_placement_adapter import SOLVERFORGE_COURSE_PLACEMENT
+
+    db = SessionLocal()
+    try:
+        if db.query(Course).count() == 0:
+            pytest.skip("timetable.db n'a pas de jeu de démo (CI/environnement neuf) — garde-fou ignoré, pas un échec.")
+
+        cp_problem = SOLVERFORGE_COURSE_PLACEMENT.build_problem(db, school_id=None)
+        SOLVERFORGE_COURSE_PLACEMENT.run_solve(
+            cp_problem, TerminationPolicy(spent_limit_seconds=3, best_score_feasible=True),
+            on_progress=lambda hard, soft: None, on_started=lambda handle: None,
+        )
+
+        ca_problem = SOLVERFORGE_CLASSROOM_ASSIGNMENT.build_problem(db, school_id=None)
+        SOLVERFORGE_CLASSROOM_ASSIGNMENT.run_solve(
+            ca_problem, TerminationPolicy(spent_limit_seconds=2, unimproved_spent_limit_seconds=1),
+            on_progress=lambda hard, soft: None, on_started=lambda handle: None,
+        )
+    finally:
+        db.rollback()
+        db.close()
 
