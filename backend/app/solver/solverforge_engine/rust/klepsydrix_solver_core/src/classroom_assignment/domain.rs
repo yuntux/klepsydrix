@@ -188,14 +188,43 @@ pub struct Schedule {
 
 /// Voir `course_placement::domain::course_placement_solver_config` pour la justification
 /// complète (`best_score_feasible` -> `i64::MIN` au niveau soft, pas un wildcard — identique ici).
+///
+/// `unimproved_spent_limit_seconds` (plan_migration_multi_solver.md §3.1, constat confirmé par
+/// lecture de `solverforge-solver` : `lower_default_runtime` — `runtime/compiler/executor/runner/
+/// lowering.rs` — pose TOUJOURS `phase_termination: None` sur la phase de recherche locale
+/// implicite du profil "model-aware" (déclenché quand `config.phases` est vide) : le
+/// `TerminationConfig` solveur-global que l'on pose ci-dessous via `config.termination` n'est
+/// JAMAIS relu pour ce champ dans ce cas précis — confirmé aussi empiriquement (`unimproved_
+/// spent_limit_seconds=1` n'avait AUCUN effet, budget complet toujours consommé). SEULE façon de
+/// l'honorer : un `TerminationConfig` posé explicitement sur la phase (`LocalSearchConfig.
+/// termination`), ce qui exige de sortir du profil "model-aware" implicite pour CETTE phase.
+/// Risque mesuré SANS INCIDENT ici (contrairement à `course_placement`, qui a DEUX variables
+/// scalaires et où remplacer le profil par défaut avait dégradé la convergence, voir plus haut
+/// dans ce fichier-plan) : CLASSROOM_ASSIGNMENT n'a qu'UNE seule variable scalaire
+/// (`RoomAssignment::classroom_idx`), donc une construction explicite à une seule étape
+/// (`ConstructionHeuristicConfig::default()`) reproduit fidèlement ce que ferait le profil par
+/// défaut — aucune structuration par-variable à perdre.
 fn classroom_assignment_solver_config(solution: &Schedule, mut config: SolverConfig) -> SolverConfig {
     config.termination = Some(solverforge::config::TerminationConfig {
         seconds_spent_limit: Some(solution.spent_limit_seconds),
-        unimproved_seconds_spent_limit: solution.unimproved_spent_limit_seconds,
         best_score_limit: solution
             .best_score_feasible
             .then(|| format!("0hard/{}soft", i64::MIN)),
         ..Default::default()
     });
+    if let Some(unimproved_seconds) = solution.unimproved_spent_limit_seconds {
+        config.phases = vec![
+            solverforge::config::PhaseConfig::ConstructionHeuristic(
+                solverforge::config::ConstructionHeuristicConfig::default(),
+            ),
+            solverforge::config::PhaseConfig::LocalSearch(solverforge::config::LocalSearchConfig {
+                termination: Some(solverforge::config::TerminationConfig {
+                    unimproved_seconds_spent_limit: Some(unimproved_seconds),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ];
+    }
     config
 }

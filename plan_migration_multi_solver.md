@@ -1759,35 +1759,79 @@ incomplet de leur API côté `klepsydrix_solver_core`)** :
   correctif rejeté) : l'arrêt anticipé fonctionne même comme prévu à l'origine, sans compromis.
   **Plus bloquant pour la bascule de `SOLVER_ENGINE` vers "solverforge" en COURSE_PLACEMENT.**
 
+**Correctif appliqué et vérifié — `unimproved_spent_limit_seconds` jamais honoré par SolverForge
+sur CLASSROOM_ASSIGNMENT (ni, par le même mécanisme, sur COURSE_PLACEMENT — voir portée ci-dessous)**
+: la question posée par l'écart "SolverForge va au bout du budget" ci-dessus (voir ancienne version
+de cette note) a été creusée — PAS "le score continue de s'améliorer" comme supposé initialement,
+confirmé par un test extrême (`unimproved_spent_limit_seconds=1` au lieu de 10) : budget TOUJOURS
+consommé en entier, 15.05s, zéro effet.
+
+Cause racine confirmée par lecture de `solverforge-solver-0.32.0` (`runtime/compiler/executor/
+runner/lowering.rs::lower_default_runtime`) : quand `config.phases` est vide (le profil
+"model-aware" par défaut, utilisé jusqu'ici par les deux domaines), la phase de recherche locale
+implicite qu'il génère reçoit TOUJOURS `phase_termination: None` — codé en dur, jamais dérivé du
+`TerminationConfig` solveur-global que `classroom_assignment_solver_config`/
+`course_placement_solver_config` posent. Le mécanisme d'arrêt "sans amélioration" existe bel et
+bien dans `solverforge-solver` (`ScopedPhaseTermination`/`UnimprovedTimeTermination`,
+`scope/solver/phase_budget.rs`), mais il n'est consulté QUE si un `TerminationConfig` est posé
+explicitement PAR PHASE (`LocalSearchConfig.termination`) — jamais depuis le niveau solveur, pour
+AUCUN domaine. Seule façon de l'honorer : sortir du profil "model-aware" implicite pour poser ce
+`TerminationConfig` directement sur la phase de recherche locale.
+
+**Corrigé pour CLASSROOM_ASSIGNMENT** (`classroom_assignment_solver_config`, domain.rs) :
+`config.phases` posé explicitement (`ConstructionHeuristicConfig::default()` + `LocalSearchConfig`
+portant `termination.unimproved_seconds_spent_limit`) UNIQUEMENT quand `unimproved_spent_limit_
+seconds` est renseigné — `config.termination` (niveau solveur) garde `seconds_spent_limit`/
+`best_score_limit`, les deux consultés correctement au niveau solveur (vérifié indépendamment,
+rien à voir avec ce bug). Risque de régression de convergence jugé nul ici (contrairement à
+COURSE_PLACEMENT, voir portée ci-dessous) : CLASSROOM_ASSIGNMENT n'a qu'UNE seule variable
+scalaire (`RoomAssignment::classroom_idx`), donc une construction explicite à une seule étape
+reproduit fidèlement ce que ferait le profil par défaut — aucune structuration par-variable à
+perdre (contrairement au correctif rejeté pour COURSE_PLACEMENT, §3.1 plus haut, où DEUX variables
+scalaires rendaient cette perte de structuration coûteuse). Nouveau test Rust dédié
+(`classroom_assignment::solve_tests::solve_stops_early_on_unimproved_time_limit_instead_of_
+running_the_full_budget`, mesure le temps écoulé) + ré-exécution du test extrême : `unimproved_
+spent_limit_seconds=1` arrête désormais la résolution en ~1s au lieu de 15s pleines.
+
+**Portée — PAS corrigé pour COURSE_PLACEMENT** : `unimproved_spent_limit_seconds` y est utilisé
+UNIQUEMENT par `optimize_pipeline_solver.py` (étape "Optimiser" 4a, `best_score_feasible=False`) —
+jamais par `start_course_placement_async`/"Générer" (`best_score_feasible=True` seul). Le même
+correctif y exigerait de reproduire fidèlement la construction PAR VARIABLE à deux étapes
+(`timeslot_idx` puis `week_type_choice_idx`, ordre et `VariableTargetConfig` précis du profil par
+défaut, `runtime/compiler/defaults/stages.rs::scalar_first_fit_config` — `pub(crate)`, donc
+invisible depuis `klepsydrix_solver_core`, à répliquer à l'aveugle) plutôt qu'une seule étape
+combinée — exactement la perte de structuration déjà identifiée comme cause de la régression du
+correctif rejeté plus haut. Pas tenté sans mesure préalable comparable à celle déjà faite pour
+`best_score_feasible` : documenté ici comme limitation connue, pas une note cosmétique, à traiter
+si l'étape "Optimiser" bascule un jour vers `SOLVER_ENGINE="solverforge"`.
+
 **Résultats** (jeu par défaut : 8 profs, 25 cours, 6 salles, budget 15s, 3 répétitions — ordres de
 grandeur, pas des chiffres de production, voir mise en garde ci-dessus sur la taille du jeu) —
-**re-mesurés après le correctif `allows_unassigned`**, `COURSE_PLACEMENT` avec `best_score_feasible
-=True` cette fois (le réglage réel de production, redevenu possible — voir "Correctif appliqué et
-vérifié" ci-dessus ; `CLASSROOM_ASSIGNMENT` inchangé, sa politique n'a jamais été concernée par le
-bug) :
+**re-mesurés après les DEUX correctifs** (`allows_unassigned` COURSE_PLACEMENT + `unimproved_
+spent_limit_seconds` CLASSROOM_ASSIGNMENT ci-dessus), `COURSE_PLACEMENT` avec `best_score_feasible
+=True` (le réglage réel de production) :
 
 | Domaine | Moteur | Temps moy. (s) | Temps min/max (s) | Hard moy. | Soft moy. |
 |---|---|---|---|---|---|
-| COURSE_PLACEMENT | timefold | 1.691 | 0.435 / 3.139 | 0.0 | 18.0 |
-| COURSE_PLACEMENT | solverforge | 0.295 | 0.281 / 0.314 | 0.0 | 17.0 |
-| CLASSROOM_ASSIGNMENT | timefold | 13.391 | 13.199 / 13.594 | 0.0 | 0.0 |
-| CLASSROOM_ASSIGNMENT | solverforge | 15.093 | 15.042 / 15.177 | 0.0 | 0.0 |
+| COURSE_PLACEMENT | timefold | 1.568 | 0.606 / 3.262 | 0.0 | 18.0 |
+| COURSE_PLACEMENT | solverforge | 0.330 | 0.287 / 0.367 | 0.0 | 17.0 |
+| CLASSROOM_ASSIGNMENT | timefold | 13.499 | 13.321 / 13.850 | 0.0 | 0.0 |
+| CLASSROOM_ASSIGNMENT | solverforge | 10.068 | 10.035 / 10.093 | 0.0 | 0.0 |
 
-(Anciens chiffres COURSE_PLACEMENT, mesurés SANS `best_score_feasible` pour contourner le bug —
-conservés pour mémoire, pas comparables un à un à la ligne ci-dessus puisque la politique a changé :
-timefold 15.73s/soft=18.3, solverforge 15.01s/soft=17.3.)
+(Anciens chiffres COURSE_PLACEMENT, mesurés SANS `best_score_feasible` pour contourner le bug
+`allows_unassigned` — conservés pour mémoire, pas comparables un à un : timefold 15.73s/soft=18.3,
+solverforge 15.01s/soft=17.3.)
 
 - **Performance** : avec `best_score_feasible=True` actif sur les deux moteurs pour
   COURSE_PLACEMENT, les deux s'arrêtent dès que le hard atteint 0, bien avant le budget de 15s —
-  et SolverForge le fait nettement plus vite (0.295s en moyenne, quasi aucune variance) que
-  Timefold (1.691s en moyenne, variance notable 0.44s-3.14s, probablement l'intervalle de
+  et SolverForge le fait nettement plus vite (0.33s en moyenne, quasi aucune variance) que
+  Timefold (1.57s en moyenne, variance notable 0.6s-3.3s, probablement l'intervalle de
   vérification de la condition d'arrêt côté JPype/JVM, déjà observé avant ce correctif). Pour
-  CLASSROOM_ASSIGNMENT (policy inchangée, pas de `best_score_feasible`), Timefold s'arrête PLUS TÔT
-  que le budget (13.39s sur 15s, via `unimproved_spent_limit_seconds=10` — convergence détectée)
-  alors que SolverForge va au bout du budget sans jamais déclencher cet arrêt anticipé sur ce jeu —
-  à creuser si l'écart se confirme sur un jeu plus gros (pourrait indiquer que l'implémentation
-  Rust de `unimproved_spent_limit_seconds` ne se déclenche pas dans les mêmes conditions que côté
-  Timefold, pas forcément un bug, mais pas encore vérifié).
+  CLASSROOM_ASSIGNMENT, le correctif `unimproved_spent_limit_seconds` ci-dessus fait maintenant
+  s'arrêter SolverForge PLUS TÔT que Timefold sur ce jeu (10.07s contre 13.50s pour un seuil de
+  non-amélioration de 10s identique côté deux moteurs) — l'écart restant (10.07s pile vs 13.50s)
+  reste à comprendre (Timefold semble détecter la convergence un peu plus tard malgré le même
+  seuil configuré), mais les deux honorent désormais réellement la limite, ce qui est l'essentiel.
 - **Qualité (COURSE_PLACEMENT)** : `HardSoftScore` ici récompense (`.reward()`) certaines
   préférences (voir `resource_preference_soft_reward`, constraints.rs/constraints.py) — soft POSITIF
   = MEILLEUR. SolverForge (17.0) légèrement sous Timefold (18.0) à budget égal sur ce jeu — même
