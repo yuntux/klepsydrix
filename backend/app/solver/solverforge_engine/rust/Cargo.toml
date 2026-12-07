@@ -11,3 +11,12 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+
+# `strip = true` : zéro effet sur le comportement (retire seulement les symboles de debug/DWARF),
+# mais nécessaire pour `klepsydrix_solver_wasm` — SANS ça, `wasm-bindgen` (harnais de test runtime,
+# plan §2.3 point 1) regénère un `.wasm` DIX FOIS plus gros que l'original (397 Mio au lieu de 29,
+# confirmé empiriquement) en réécrivant les sections DWARF d'un binaire fortement monomorphisé
+# (flux de contraintes génériques, voir le commentaire sur la pile `rayon`) — un symptôme connu de
+# `wasm-bindgen` sur ce genre de code, pas un bug de ce portage.
+[profile.release]
+strip = true

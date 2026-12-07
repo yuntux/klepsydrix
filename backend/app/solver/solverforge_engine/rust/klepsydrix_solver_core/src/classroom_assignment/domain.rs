@@ -63,6 +63,7 @@ use crate::classroom_assignment::constraints::define_room_constraints;
 /// ici tient lieu d'INDEX dans `Schedule::classrooms()` (voir le commentaire de module ci-dessus),
 /// pas l'identifiant BDD réel. `name` de l'original absent : non consommé par les contraintes déjà
 /// portées (même discipline que `Teacher`/`Division` côté `course_placement`).
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct Classroom {
     #[planning_id]
@@ -71,6 +72,7 @@ pub struct Classroom {
 }
 
 /// Miroir de la vraie `PlanningFixedRoomBooking` côté Python.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct FixedRoomBooking {
     // Synthétique, absent de l'original Python (comme `ClassPartLink.id` côté `course_placement`)
@@ -94,6 +96,7 @@ pub struct FixedRoomBooking {
 /// Miroir de la vraie `PlanningRoomOptimizationSettings` côté Python — voir le commentaire de
 /// module ci-dessus pour la jointure "clé constante" utilisée pour l'atteindre depuis les flux
 /// `RoomAssignment`. `id` synthétique, même raisonnement que `FixedRoomBooking.id`.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct RoomOptimizationSettings {
     #[planning_id]
@@ -114,6 +117,7 @@ pub struct RoomOptimizationSettings {
 /// (constraints.rs) compare directement `p.resource_id == a.classroom_idx`, ce `resource_id` doit
 /// donc être traduit dans ce MÊME espace d'index par le futur binding PyO3 (comme `FixedRoomBooking
 /// ::classroom_idx` ci-dessus), pas laissé en id BDD réel comme côté `course_placement`.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct Preference {
     #[planning_id]
@@ -126,6 +130,7 @@ pub struct Preference {
     pub period_mask: i64,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 #[planning_entity]
 pub struct RoomAssignment {
     #[planning_id]
@@ -158,6 +163,7 @@ pub struct RoomAssignment {
 // `config = "classroom_assignment_solver_config"` traduit dynamiquement `engine_protocol.
 // TerminationPolicy` -> `SolverConfig` (PAS un `solver.toml` figé, voir son commentaire complet
 // côté `course_placement`).
+#[derive(serde::Serialize, serde::Deserialize)]
 #[planning_solution(constraints = "define_room_constraints", config = "classroom_assignment_solver_config")]
 pub struct Schedule {
     #[problem_fact_collection]

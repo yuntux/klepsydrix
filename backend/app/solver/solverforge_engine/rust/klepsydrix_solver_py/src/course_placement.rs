@@ -184,7 +184,9 @@ impl From<PyClassPartLink> for ClassPartLink {
 /// Vec<usize>` du côté Python se transforme directement en `Vec<Teacher>`.
 #[derive(FromPyObject)]
 struct PyResourceConstraint {
-    id: usize,
+    // `i64`, PAS `usize` — voir le commentaire de `domain.rs::ResourceConstraint::id` (ids
+    // NÉGATIFS délibérés pour les lignes synthétisées depuis `SubjectToSubjectConstraint`).
+    id: i64,
     resource_type: String,
     resource_id: usize,
     max_hours_per_day: Option<i64>,

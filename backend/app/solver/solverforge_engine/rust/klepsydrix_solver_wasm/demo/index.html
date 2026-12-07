@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<title>klepsydrix_solver_wasm — test runtime</title>
+<!--
+  Verdict déjà tranché (plan_migration_multi_solver.md §2.3 point 1 / §5.5) : KO, receiver.blocking_recv()
+  panique sous wasm32-unknown-unknown ("condvar wait not supported"). Cette page reste pour la
+  reproduire/ré-expérimenter après un futur contournement (sondage non bloquant ou wasm-bindgen-rayon).
+
+  Pour régénérer :
+  - pkg/ (glue JS + .wasm, ignoré par git) :
+      cargo build --release --target wasm32-unknown-unknown -p klepsydrix_solver_wasm
+      wasm-bindgen target/wasm32-unknown-unknown/release/klepsydrix_solver_wasm.wasm \
+        --target web --out-dir klepsydrix_solver_wasm/demo/pkg --out-name klepsydrix_solver_wasm
+      (exécuté depuis backend/app/solver/solverforge_engine/rust/)
+  - *_demo.json (jeu de démo réel, timetable.db) :
+      backend/.venv/bin/python -m backend.scripts.dump_wasm_demo_data
+  - Servir ce dossier (modules ES + fetch() exigent http://, pas file://) :
+      python3 -m http.server 8780 --directory backend/app/solver/solverforge_engine/rust/klepsydrix_solver_wasm/demo
+-->
+
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  button { font-size: 1rem; padding: 0.5rem 1rem; margin-right: 0.5rem; cursor: pointer; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; white-space: pre-wrap; }
+  .status { font-weight: bold; }
+  .ok { color: #166534; }
+  .err { color: #b91c1c; }
+  .pending { color: #92400e; }
+</style>
+</head>
+<body>
+<h1>klepsydrix_solver_wasm — test runtime</h1>
+<p>
+  Vérifie si <code>solverforge::SolverManager::solve</code> (donc <code>rayon::spawn</code>) s'exécute
+  réellement sous <code>wasm32-unknown-unknown</code> (plan_migration_multi_solver.md §2.3 point 1 —
+  ça compile, mais ce n'était pas vérifié au runtime). Données du jeu de démo réel
+  (<code>timetable.db</code>). Chaque bouton tourne dans un Web Worker dédié : si l'appel bloque
+  indéfiniment, seul le Worker gèle, pas cette page.
+</p>
+
+<h2>COURSE_PLACEMENT</h2>
+<button id="btn-cp">Lancer (48 cours, 108 créneaux)</button>
+<p class="status" id="status-cp"></p>
+<pre id="result-cp"></pre>
+
+<h2>CLASSROOM_ASSIGNMENT</h2>
+<button id="btn-ca">Lancer (0 affectation — ce jeu de démo n'a aucune salle "groupe" à choisir)</button>
+<p class="status" id="status-ca"></p>
+<pre id="result-ca"></pre>
+
+<script>
+const TIMEOUT_MS = 20000;
+
+function run(domain, jsonFile) {
+  const statusEl = document.getElementById(`status-${domain === "course_placement" ? "cp" : "ca"}`);
+  const resultEl = document.getElementById(`result-${domain === "course_placement" ? "cp" : "ca"}`);
+  const btnEl = document.getElementById(`btn-${domain === "course_placement" ? "cp" : "ca"}`);
+
+  btnEl.disabled = true;
+  resultEl.textContent = "";
+  statusEl.className = "status pending";
+  statusEl.textContent = "En cours…";
+
+  const worker = new Worker("worker.js", { type: "module" });
+  const start = performance.now();
+  let settled = false;
+
+  const timeoutId = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    statusEl.className = "status err";
+    statusEl.textContent = `Aucune réponse après ${TIMEOUT_MS / 1000}s — confirme l'hypothèse du plan : ` +
+      "rayon::spawn ne s'exécute pas sous wasm32-unknown-unknown (mode de repli mono-thread sans " +
+      "appel broadcast/join pour le débloquer).";
+    btnEl.disabled = false;
+    worker.terminate();
+  }, TIMEOUT_MS);
+
+  worker.onmessage = (event) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutId);
+    const elapsed = ((performance.now() - start) / 1000).toFixed(2);
+    if (event.data.ok) {
+      statusEl.className = "status ok";
+      statusEl.textContent = `Résolu en ${elapsed}s.`;
+      resultEl.textContent = event.data.result;
+    } else {
+      statusEl.className = "status err";
+      const hint = event.data.error === "unreachable"
+        ? " (panic Rust — voir la console du navigateur pour le message complet ; verdict connu : "
+          + "receiver.blocking_recv() panique avec \"condvar wait not supported\", wasm32-unknown-unknown "
+          + "n'a pas de vraies variables de condition sans threads)"
+        : "";
+      statusEl.textContent = `Erreur après ${elapsed}s : ${event.data.error}${hint}`;
+    }
+    btnEl.disabled = false;
+    worker.terminate();
+  };
+
+  worker.onerror = (event) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutId);
+    statusEl.className = "status err";
+    statusEl.textContent = `Erreur Worker : ${event.message}`;
+    btnEl.disabled = false;
+  };
+
+  fetch(jsonFile)
+    .then((r) => r.text())
+    .then((json) => worker.postMessage({ domain, json }));
+}
+
+document.getElementById("btn-cp").addEventListener("click", () => run("course_placement", "course_placement_demo.json"));
+document.getElementById("btn-ca").addEventListener("click", () => run("classroom_assignment", "classroom_assignment_demo.json"));
+</script>
+</body>
+</html>

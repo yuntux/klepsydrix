@@ -34,6 +34,7 @@ use solverforge::SolverConfig;
 
 use crate::course_placement::constraints::define_constraints;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct Timeslot {
     #[planning_id]
@@ -53,6 +54,7 @@ pub struct Timeslot {
 /// `class_part_a_id`/`class_part_b_id`), `id` ajouté ici uniquement parce que `#[problem_fact]`
 /// exige un `#[planning_id]` (même situation que `Preference.id` plus bas, non consommé par les
 /// contraintes elles-mêmes).
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct ClassPartLink {
     #[planning_id]
@@ -68,6 +70,7 @@ pub struct ClassPartLink {
 /// teacher))`, un vrai problem fact séparé des cours, pas une liste d'ids dérivée des cours (les
 /// deux sont équivalents en pratique — un professeur sans aucun cours ne peut jamais violer une
 /// contrainte de volume horaire — mais autant mirroir le vrai domaine).
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct Teacher {
     #[planning_id]
@@ -79,10 +82,22 @@ pub struct Teacher {
 /// `late_start_time`/`late_start_days_per_week`/`early_end_time`/`early_end_days_per_week`/...
 /// restent absents, à ajouter au fil des prochaines contraintes de cette famille qui en ont
 /// besoin (même discipline que partout ailleurs dans ce portage).
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct ResourceConstraint {
+    // `i64`, PAS `usize` : `id` sert UNIQUEMENT de `#[planning_id]` (égalité/hachage pour
+    // `group_by` — jamais lu par aucune contrainte, confirmé par `grep` dans constraints.rs),
+    // donc aucune raison métier de l'exiger non-négatif. `course_placement_common.
+    // gather_course_placement_data` donne délibérément un id NÉGATIF (`-rc.id`) aux lignes
+    // synthétisées depuis `SubjectToSubjectConstraint` (resource_type="Subject") pour qu'elles ne
+    // collisionnent jamais avec un vrai `ResourceConstraint.id` BDD (toujours positif,
+    // auto-incrémenté) — les deux familles partagent une seule liste Python, jamais désambiguïsée
+    // autrement. `usize` ici faisait planter `solve_course_placement`/`score_course_placement`
+    // (PyO3 : "can't convert negative int to unsigned") dès qu'une vraie contrainte `Subject`
+    // traverse cette frontière — jamais détecté avant (aucun test différentiel ni comparaison
+    // n'avait encore exercé ce chemin avec des données réelles contenant une telle contrainte).
     #[planning_id]
-    pub id: usize,
+    pub id: i64,
     pub resource_type: String,
     pub resource_id: usize,
     pub max_hours_per_day: Option<i64>,
@@ -134,6 +149,7 @@ pub struct ResourceConstraint {
 /// vivent sur la vraie `PlanningResourceConstraint` (`resource_type="Division"`), déjà portée
 /// (`ResourceConstraint` ci-dessus) — aucun nouveau champ nécessaire pour cette moitié de la
 /// famille.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct Division {
     #[planning_id]
@@ -147,6 +163,7 @@ pub struct Division {
 /// famille `course_to_course_*` (`for_each(PlanningCourseToCourseConstraint)`, jamais dérivé des
 /// cours eux-mêmes). `type` est un mot-clé réservé en Rust : renommé `kind` ici, remappé côté
 /// binding PyO3 (`course_placement.rs`, `#[pyo3(attribute("type"))]`) plutôt que porté tel quel.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct CourseToCourseConstraint {
     #[planning_id]
@@ -165,6 +182,7 @@ pub struct CourseToCourseConstraint {
     pub is_optional: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct Preference {
     #[planning_id]
@@ -189,6 +207,7 @@ pub struct Preference {
 /// Miroir de la vraie `PlanningGroupDemand` côté Python — SANS `id` dans l'original (comme
 /// `ClassPartLink`), `id` ajouté ici uniquement parce que `#[problem_fact]` l'exige. Nécessaire
 /// pour `classroom_group_capacity` (constraints.rs).
+#[derive(serde::Serialize, serde::Deserialize)]
 #[problem_fact]
 pub struct GroupDemand {
     #[planning_id]
@@ -200,6 +219,7 @@ pub struct GroupDemand {
     pub group_leaf_ids: Vec<usize>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 #[planning_entity]
 pub struct Course {
     #[planning_id]
@@ -294,6 +314,7 @@ impl Course {
 // lui-même, voir `tests/readme_examples/nurses/schedule.rs` : `spent_limit_seconds`/`best_score_
 // feasible`/`unimproved_spent_limit_seconds` vivent directement sur la solution, PAS dans un
 // fichier `solver.toml` figé — le budget de résolution n'est pas une constante de compilation.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[planning_solution(constraints = "define_constraints", config = "course_placement_solver_config")]
 pub struct Schedule {
     #[problem_fact_collection]

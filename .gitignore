@@ -75,6 +75,12 @@ docs/_build/
 .pybuilder/
 target/
 
+# Glue JS + binaire généré par `wasm-bindgen` pour le harnais klepsydrix_solver_wasm (plan_
+# migration_multi_solver.md §2.3 point 1) — régénéré par `wasm-bindgen target/wasm32-unknown-
+# unknown/release/klepsydrix_solver_wasm.wasm --target web --out-dir .../demo/pkg --out-name
+# klepsydrix_solver_wasm` depuis `target/` (déjà ignoré ci-dessus), jamais écrit à la main.
+backend/app/solver/solverforge_engine/rust/klepsydrix_solver_wasm/demo/pkg/
+
 # Jupyter Notebook
 .ipynb_checkpoints
 

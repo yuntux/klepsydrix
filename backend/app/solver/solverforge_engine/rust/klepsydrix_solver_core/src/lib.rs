@@ -38,9 +38,22 @@ pub mod course_placement;
 /// profondeur de jointure incrémentale encore plus grande — marge délibérée, coût mémoire
 /// négligeable (mémoire VIRTUELLE réservée par thread du pool, jamais commise avant d'être
 /// réellement utilisée).
+///
+/// **PAS appelée sous `wasm32-unknown-unknown`** (plan §2.3 point 1, harnais de test runtime
+/// `klepsydrix_solver_wasm`) : un `build_global()` explicite échoue TOUJOURS là (aucun vrai
+/// thread OS), mais — confirmé empiriquement par ce même harnais — cet échec laisse le registre
+/// global `rayon` dans un état figé ("poisoned"), et le PREMIER `rayon::spawn` paresseux QUE FAIT
+/// ENSUITE `SolverManager::submit` panique (`"The global thread pool has not been initialized"`,
+/// `ThreadPoolBuildError { kind: GlobalPoolAlreadyInitialized }`) plutôt que de basculer
+/// silencieusement en mode mono-thread comme le documente `rayon-core` pour le cas où RIEN n'a
+/// encore touché ce registre. Omettre cet appel sous wasm32 laisse `rayon::spawn` être le tout
+/// premier à initialiser le registre global, ce qui bascule bien en mode de repli mono-thread.
 pub fn ensure_large_stack_rayon_pool() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = rayon::ThreadPoolBuilder::new().stack_size(256 * 1024 * 1024).build_global();
-    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let _ = rayon::ThreadPoolBuilder::new().stack_size(256 * 1024 * 1024).build_global();
+        });
+    }
 }

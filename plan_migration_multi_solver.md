@@ -1590,6 +1590,62 @@ trace, plutôt que supprimés silencieusement (cohérent avec la pratique de ce 
        elle n'a pas été faite cette session. Le scoring pur (`analyze()`, synchrone, pas de `spawn`)
        n'a lui aucune raison d'être affecté par cette réserve. Les docs du crate `solverforge` lui-même
        sont muettes sur le sujet wasm — ni confirmé ni infirmé par ses propres mainteneurs.
+
+     **VERDICT RUNTIME, tranché** (harnais réel construit et exécuté dans un navigateur — `klepsydrix_
+     solver_wasm/src/lib.rs` expose `solve_course_placement`/`solve_classroom_assignment` en JSON-in/
+     JSON-out, `klepsydrix_solver_wasm/demo/` sert une page HTML + Web Worker qui les appelle sur le
+     jeu de démo réel, `timetable.db`) : **NON, `SolverManager::solve` ne peut PAS s'exécuter sous
+     `wasm32-unknown-unknown` en l'état.** La cause n'est PAS celle suspectée ci-dessus
+     (`rayon::spawn`/mode de repli mono-thread — qui se comporte en fait correctement, voir le point
+     suivant) mais `receiver.blocking_recv()` lui-même (le mécanisme d'attente de `SolverManager`,
+     identique côté PyO3) : il finit par appeler `std::sync::Condvar::wait` pour parquer le thread
+     appelant jusqu'au message suivant, et la std de cette cible n'implémente PAS les variables de
+     condition sans vrais threads — panique IMMÉDIATE et reproductible ("panicked at .../std/src/sys/
+     sync/condvar/no_threads.rs:23:9: condvar wait not supported"), vérifié à la fois sur COURSE_
+     PLACEMENT (48 cours réels du jeu de démo) ET CLASSROOM_ASSIGNMENT (jeu vide), même résultat en
+     ~0,1s à chaque fois — pas un blocage silencieux à budget variable comme redouté, un échec dur et
+     systématique, détecté en quelques dixièmes de seconde.
+     - **Piège annexe découvert en chemin** : `ensure_large_stack_rayon_pool` (appelée avant TOUT
+       `MANAGER.solve`, voir son commentaire) appelle explicitement `rayon::ThreadPoolBuilder::
+       build_global()` — sous wasm32, cet appel échoue TOUJOURS (pas de vrais threads OS) mais laisse
+       le registre global `rayon` dans un état figé ("poisoned"), et le PREMIER `rayon::spawn`
+       paresseux QUE FAIT ENSUITE `SolverManager::submit` panique ("The global thread pool has not
+       been initialized", `ThreadPoolBuildError { kind: GlobalPoolAlreadyInitialized }`) plutôt que de
+       basculer silencieusement en mode mono-thread comme documenté pour le cas où RIEN n'a encore
+       touché ce registre. Corrigé (`klepsydrix_solver_core::ensure_large_stack_rayon_pool`,
+       `#[cfg(not(target_arch = "wasm32"))]` autour du corps de la fonction, zéro effet côté serveur) :
+       une fois cet appel omis sous wasm32, le mode de repli mono-thread de `rayon` s'enclenche
+       correctement — c'est ALORS qu'on atteint la vraie cause (`condvar wait not supported`
+       ci-dessus), confirmant que `rayon::spawn`/le mode mono-thread n'étaient jamais le problème.
+     - **Pas un bug de ce portage** : une limite fondamentale de `wasm32-unknown-unknown` (la cible
+       standard, sans threads). La lever exigerait soit (a) `wasm32-unknown-unknown` + la feature
+       `atomics`/`bulk-memory` + un vrai pool de Web Workers partageant un `SharedArrayBuffer` (threads
+       WASM réels — `wasm-bindgen-rayon` existe pour ça, mais exige les en-têtes COOP/COEP du serveur
+       et une configuration de build bien plus lourde), soit (b) remplacer `blocking_recv()` par un
+       sondage non bloquant (`try_recv()` dans une boucle `async`/`setTimeout`, qui rendrait la main
+       loop JS entre deux essais). Les deux sont des chantiers à part entière, hors de la portée du
+       harnais minimaliste construit ici — non entrepris, documentés comme suite possible si le
+       besoin d'un solveur 100% client (hors ligne, zéro appel serveur) se confirme un jour (voir
+       Phase 5 plus bas, "Branchement du moteur WASM dans l'IHM", dont la prémisse — "la vérification
+       wasm32 du §2.3 rend ce paradigme concrètement atteignable" — est donc MAINTENANT À REVOIR : pas
+       sans l'un des deux contournements ci-dessus).
+     - **Correctif additif appliqué et vérifié, découvert en construisant le harnais, sans rapport
+       avec WASM** : le jeu de démo réel faisait planter `solve_course_placement` natif (PyO3)
+       lui-même — `PyResourceConstraint.id: usize` ne pouvait pas représenter les ids NÉGATIFS que
+       `gather_course_placement_data` donne délibérément (`-rc.id`) aux lignes synthétisées depuis
+       `SubjectToSubjectConstraint` (`resource_type="Subject"`), pour qu'elles ne collisionnent
+       jamais avec un vrai `ResourceConstraint.id` BDD dans la même liste Python — jamais filtré par
+       `course_placement_adapter.py` (qui ne filtre que `resource_id is None`, pas le signe de `id`).
+       Jamais exercé avant cette session (aucun test différentiel ni comparaison n'utilisait le jeu
+       de démo réel — tous les tests `subject_*` passent un `id` positif codé en dur). **Corrigé** :
+       `id: i64` (`domain.rs::ResourceConstraint`, `PyResourceConstraint`) — `id` n'étant de toute
+       façon jamais lu par aucune contrainte (seul `#[planning_id]` l'exige structurellement), le
+       passage en signé est purement structurel, zéro risque de régression. Nouveau test de
+       régression dédié (`test_resource_constraint_negative_id_does_not_crash_pyo3_extraction`,
+       `backend/tests/test_solver.py`, id négatif réel au lieu du positif habituel) + suite Rust (8
+       tests) et suite Python complète (1064 tests) au vert. Le harnais JSON n'a plus besoin de son
+       contournement (id remplacé par l'index de liste) — retiré, le vrai id négatif traverse
+       maintenant correctement la frontière JSON/Rust.
    Coût de le faire dès maintenant : quasi nul (un `Cargo.toml` de workspace + 3 dossiers). Coût de
    NE PAS le faire : réorganiser un seul gros crate en 3 plus tard oblige à retoucher tous les
    chemins d'import Rust déjà écrits — un refactor pur sans valeur ajoutée, à éviter en le faisant
@@ -1936,16 +1992,19 @@ question « quel moteur calcule, côté serveur ? » (Timefold vs SolverForge, �
 à une question orthogonale : « où le calcul s'exécute-t-il ? » (serveur vs navigateur) — exactement
 le « paradigme 6 — WebAssembly navigateur » déjà esquissé dans
 `idees_optimisation_multi_etablissement.md` §3/§4.2/§5, mais écrit à l'époque pour un portage
-Java/GraalVM Web Image de Timefold. La vérification wasm32 du §2.3 (ce même crate `solverforge`,
-en Rust, compile pour `wasm32-unknown-unknown`) rend ce paradigme concrètement atteignable pour la
-première fois sans portage de langage — `klepsydrix_solver_core` est déjà le même code que celui
-qui tourne côté serveur, il ne reste qu'à l'exposer au navigateur. Cette phase ne redécide donc pas
-le paradigme 6, elle le reprend à son compte côté Rust/wasm-bindgen à la place de Java/GraalVM, et
-le détaille jusqu'au niveau endpoint/IHM. **Préalable explicite** : cette phase ne peut démarrer en
-implémentation réelle qu'une fois le point ouvert du §2.3 (le comportement de `SolverManager` /
-`rayon::spawn` sous wasm32 au runtime, pas seulement à la compilation) effectivement levé — voir
-§5.5. Les sections 5.1 à 5.4 ci-dessous peuvent en revanche être tranchées et préparées dès
-maintenant, car elles ne dépendent pas de ce point.
+Java/GraalVM Web Image de Timefold. `klepsydrix_solver_core` compile bien pour `wasm32-unknown-
+unknown` (§2.3 point 1) — mais un VRAI solve complet (pas le scoring synchrone du §5.4) s'est
+depuis révélé bloqué au runtime, PAS seulement à la compilation (voir §5.5, verdict tranché par un
+harnais réel : `SolverManager::solve` panique systématiquement sous cette cible,
+`receiver.blocking_recv()` exigeant des variables de condition que la cible standard sans threads
+n'implémente pas). Ce paradigme reste donc atteignable en PRINCIPE (même code Rust, pas de portage
+de langage), mais PAS encore concrètement, sans l'un des deux contournements non triviaux listés en
+§5.5. Cette phase ne redécide donc pas le paradigme 6, elle le reprend à son compte côté
+Rust/wasm-bindgen à la place de Java/GraalVM, et le détaille jusqu'au niveau endpoint/IHM.
+**Préalable explicite** : cette phase ne peut démarrer en implémentation réelle pour un solve
+complet qu'une fois l'un des deux contournements du §5.5 effectivement construit. Les sections 5.1
+à 5.4 ci-dessous peuvent en revanche être tranchées et préparées dès maintenant, car elles ne
+dépendent pas de ce point (scoring synchrone uniquement, jamais `SolverManager`).
 
 ### 5.1 Qui décide « serveur » vs « navigateur » ? (point ouvert)
 
@@ -2063,38 +2122,38 @@ navigateur construit le dictionnaire du problème à partir de son store local* 
 - Mesure à produire une fois implémenté, même esprit que §3.1 : gain de temps de réponse bout en
   bout heatmap serveur vs. heatmap locale wasm, pas une impression qualitative.
 
-### 5.5 Progression et annulation en mode WASM — solve complet (point ouvert, bloquant)
+### 5.5 Progression et annulation en mode WASM — solve complet (point TRANCHÉ : bloqué, pas juste risqué)
 
 Un vrai solve complet dans le navigateur (par opposition au scoring synchrone du §5.4) a besoin
 d'un équivalent navigateur de `on_progress`/`on_started` (consommés aujourd'hui par `SolverState`,
 côté serveur) et d'un mécanisme d'annulation (`SolverState.stop_solving`, `POST
 /api/timetable/stop`) — mais la question préalable, posée et documentée en §2.3 sans réponse
-empirique, reste : **`SolverManager::submit` (qui repose sur `rayon::spawn` non bloquant) a-t-il
-une chance de s'exécuter du tout sous `wasm32-unknown-unknown`, où le pool global `rayon` retombe
-en mode mono-thread d'après la documentation de `rayon-core` elle-même ?** Cette phase ne peut pas
-trancher ce point sans un test réel (`wasm-bindgen-test`, navigateur ou Node — jamais exécuté à ce
-jour, cf. §2.3) — tant qu'il n'est pas levé empiriquement, tout solve complet en wasm reste
-bloqué, pas seulement risqué.
+empirique à l'époque, est maintenant **tranchée, par un harnais réel** (`klepsydrix_solver_wasm/
+demo/`, voir §2.3 point 1) : **NON, `SolverManager::submit` ne peut PAS s'exécuter sous
+`wasm32-unknown-unknown` en l'état** — pas à cause de `rayon::spawn`/du pool global (dont le mode
+de repli mono-thread se comporte correctement une fois qu'on ne le court-circuite pas, voir §2.3),
+mais parce que `receiver.blocking_recv()` (le mécanisme d'attente de `SolverManager`) appelle
+`std::sync::Condvar::wait`, non implémenté sans vrais threads sur cette cible — panique immédiate
+et systématique ("condvar wait not supported"), vérifiée sur le jeu de démo réel. Tout solve
+complet en wasm reste donc bloqué, pas seulement risqué — pas un point à lever par une
+vérification future, un fait acquis tant qu'aucun des deux contournements ci-dessous n'est fait.
 
-Deux pistes pour le lever ou le contourner, aucune choisie ni vérifiée :
-- **Vérifier empiriquement** si un appel bloquant (`join`/`broadcast`, au sens de la documentation
-  `rayon-core` citée en §2.3) peut être inséré du côté appelant pour donner l'« ouverture »
-  nécessaire au job soumis par `rayon::spawn` — si c'est le cas, `SolverManager` reste utilisable
-  tel quel en wasm, moyennant ce détail d'intégration côté binding `klepsydrix_solver_wasm`.
-- **Contourner `SolverManager` entièrement** : la façade `solverforge` ré-exporte des primitives de
-  plus bas niveau — `local_search`, `Search`, `SearchContext` — potentiellement une façon
-  synchrone de lancer construction + recherche locale directement, sans jamais passer par
-  `rayon::spawn`/un thread de fond. Non vérifié utilisable en l'état (cf. §2.3, « noté, pas encore
-  vérifié ») — à investiguer avant d'écrire du code `klepsydrix_solver_wasm` réel pour ce cas.
-- **Alternative plus lourde, non recommandée en premier** : `wasm-bindgen-rayon`, qui donne du vrai
-  multi-threading rayon en navigateur via des Web Workers + `SharedArrayBuffer` — nécessite des
-  en-têtes HTTP `COOP`/`COEP` spécifiques sur le serveur qui sert la page (changement
-  d'infrastructure, pas seulement de code). À envisager seulement si les deux pistes ci-dessus
-  échouent, pas comme premier choix.
+Deux pistes pour le lever, ni l'une ni l'autre tentée (hors de portée du harnais minimaliste du
+§2.3 point 1) :
+- **Remplacer `blocking_recv()` par un sondage non bloquant** (`try_recv()` dans une boucle
+  `async`/`setTimeout`, qui rend la main loop JS entre deux essais) — reste sur `wasm32-unknown-
+  unknown` standard (sans threads), mais exige d'exposer une API ASYNC côté `klepsydrix_solver_wasm`
+  (`js_sys::Promise`/`wasm_bindgen_futures`), pas les deux fonctions synchrones JSON-in/JSON-out du
+  harnais actuel — changement d'API, pas seulement d'implémentation interne.
+- **`wasm-bindgen-rayon`** : du vrai multi-threading rayon en navigateur via des Web Workers +
+  `SharedArrayBuffer` (target `wasm32-unknown-unknown` + features `atomics`/`bulk-memory`) —
+  nécessite des en-têtes HTTP `COOP`/`COEP` spécifiques sur le serveur qui sert la page (changement
+  d'infrastructure, pas seulement de code) ET laisserait `blocking_recv()` bloquer un vrai Worker
+  (ce qui, cette fois, fonctionnerait réellement — un Worker peut légitimement attendre).
 
-En attendant la levée de ce point, le périmètre immédiatement livrable de cette Phase 5 est
+En l'absence de l'un des deux, le périmètre immédiatement livrable de cette Phase 5 reste
 `§5.1`–`§5.4` — un solve complet en wasm (placement automatique, attribution des salles) reste au
-statut « non tranché », au même titre que les paradigmes 3/4 de
+statut « bloqué », au même titre que les paradigmes 3/4 de
 `idees_optimisation_multi_etablissement.md` §3.
 
 ---

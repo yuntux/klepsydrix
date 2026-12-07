@@ -4146,6 +4146,31 @@ def _two_subjects(db_session: Session):
     return subjects[0], subjects[1]
 
 
+def test_resource_constraint_negative_id_does_not_crash_pyo3_extraction(db_session: Session):
+    """**DIAGNOSTIC** (découvert en construisant le harnais de test WASM, plan_migration_multi_
+    solver.md §2.3 point 1) — `course_placement_common.gather_course_placement_data` donne
+    délibérément un id NÉGATIF (`-rc.id`) aux `ResourceConstraintData` synthétisées depuis
+    `SubjectToSubjectConstraint` (`resource_type="Subject"`), pour qu'elles ne collisionnent jamais
+    avec un vrai `ResourceConstraint.id` BDD (toujours positif) dans la même liste Python — voir son
+    commentaire. Tous les tests `subject_*` existants (`_rust_rc(1, "Subject", ...)`) utilisent un
+    id positif codé en dur, donc n'ont jamais exercé cette convention réelle : `PyResourceConstraint.
+    id` en `usize` faisait planter l'extraction PyO3 (`"can't convert negative int to unsigned"`)
+    dès qu'un id négatif réel la traversait — jamais détecté avant que le jeu de démo réel (BDD,
+    donc de vrais id négatifs) soit utilisé pour la première fois. Corrigé : `id: i64` (domain.rs/
+    PyResourceConstraint), `id` n'étant de toute façon jamais lu par aucune contrainte (seul
+    `#[planning_id]` l'exige structurellement)."""
+    from klepsydrix_solver_py import score_course_placement
+
+    sub1, sub2 = _two_subjects(db_session)
+    rc = [_rust_rc(-1, "Subject", sub1.id, target_subject_b_id=sub2.id, incompatible_same_half_day=True, is_optional=False)]
+    hard, soft, breakdown = score_course_placement(
+        [_rust_ts(0, 1, 480), _rust_ts(1, 1, 510)],
+        [_rust_course(1, 0, duration_minutes=30, subject_id=sub1.id, all_division_ids=[1]), _rust_course(2, 1, duration_minutes=30, subject_id=sub2.id, all_division_ids=[1])],
+        [], [], [], rc,
+    )
+    assert breakdown.get("Subject Incompatible Same Half Day Mandatory", (0, 0, 0))[:2] == (-1000, 0)
+
+
 def test_subject_incompatible_same_half_day_mandatory_matches_rust_port(db_session: Session):
     """`c1` (sujet A, 480) et `c2` (sujet B, 510) partagent la même demi-journée (matin) — viole
     `SubjectToSubjectConstraint.incompatible_same_half_day`. Cas négatif : `c2` l'après-midi (900)."""

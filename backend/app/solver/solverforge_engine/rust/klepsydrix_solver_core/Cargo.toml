@@ -5,14 +5,20 @@ edition.workspace = true
 
 # Zéro dépendance à PyO3 ou wasm-bindgen (plan_migration_multi_solver.md §2.3) — ce crate doit
 # rester utilisable aussi bien par klepsydrix_solver_py (serveur) que par le futur
-# klepsydrix_solver_wasm (navigateur). serde (DTOs d'entrée/sortie du cœur, §2.3 point 4) sera
-# ajoutée quand domain.rs aura un contenu réel à sérialiser — inutile tant qu'il est vide.
+# klepsydrix_solver_wasm (navigateur).
 #
 # solverforge (voir §0 "Correction majeure" du plan) : ni ce crate, ni solverforge lui-même, ne
 # dépendent de PyO3/wasm-bindgen — la façade solverforge reste donc utilisable depuis les deux
 # cibles, exactement comme ce crate.
 [dependencies]
-solverforge = "0.32.0"
+solverforge = { version = "0.32.0", features = ["serde"] }
+
+# §2.3 point 4 : DTOs d'entrée/sortie du cœur — ajoutée maintenant que domain.rs a un contenu réel
+# à sérialiser (frontière JSON de `klepsydrix_solver_wasm`, voir son commentaire de module). Le
+# feature "serde" de `solverforge` ci-dessus donne `Serialize`/`Deserialize` à `HardSoftScore`
+# (`solverforge-core`) — sans lui, `#[derive(Serialize, Deserialize)]` sur `Schedule::score` ne
+# compilerait pas.
+serde = { version = "1", features = ["derive"] }
 
 # Dépendance DIRECTE (pas seulement transitive via `solverforge`) : nécessaire pour pré-initialiser
 # le pool GLOBAL `rayon` avec une pile plus grande AVANT que `SolverManager::submit` (qui appelle
